@@ -2,7 +2,8 @@
 // 대상: Pos + Body(r) + Solid{ mass }  (mass = Infinity 이면 밀리지 않는 고정체: 구조물 등)
 // 공간 해시로 근처 개체만 검사하므로 개체 수가 늘어도 버틸 수 있음.
 (function (g) {
-  function separation(world, { cell = 64, iterations = 2, ignore } = {}) {
+  // gap: 유닛 사이에 항상 띄워 둘 여백(px). 0이면 테두리끼리 맞닿음
+  function separation(world, { cell = 64, iterations = 4, gap = 3, ignore } = {}) {
     const rows = world.query('Solid', 'Pos', 'Body');
     for (let it = 0; it < iterations; it++) {
       const grid = new Map();
@@ -19,7 +20,7 @@
             if (idB <= idA) continue;                 // 쌍마다 한 번만
             if (ignore && ignore(world, idA, idB)) continue;
             let dx = pB.x - pA.x, dy = pB.y - pA.y;
-            const min = bA.r + bB.r, d2 = dx * dx + dy * dy;
+            const min = bA.r + bB.r + gap, d2 = dx * dx + dy * dy;
             if (d2 >= min * min) continue;
             let d = Math.sqrt(d2);
             if (d < 1e-6) { const a = (idA * 2.399) % (Math.PI * 2); dx = Math.cos(a); dy = Math.sin(a); d = 1; }
@@ -45,7 +46,7 @@
       let ang = 0, rad = 0, pos;
       for (let tries = 0; tries < 500; tries++) {
         pos = { x: center.x + Math.cos(ang) * rad, y: center.y + Math.sin(ang) * rad };
-        if (placed.every(q => Math.hypot(q.x - pos.x, q.y - pos.y) >= q.r + r + 2)) break;
+        if (placed.every(q => Math.hypot(q.x - pos.x, q.y - pos.y) >= q.r + r + 6)) break;
         ang += 0.9; rad += 1.5;
       }
       placed.push({ ...pos, r }); out[i] = pos;

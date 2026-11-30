@@ -63,7 +63,7 @@ NSandbox.register({
         if (!m.towing) continue;
         const tp = w.get(m.towing, 'Pos');
         if (!tp) { m.towing = null; continue; }
-        if (!w.has(m.towing, 'Towed') && dist(p, tp) < 18) {
+        if (!w.has(m.towing, 'Towed') && dist(p, tp) < w.get(id, 'Body').r + w.get(m.towing, 'Body').r + 6) {
           w.add(m.towing, 'Towed', { by: id });
           w.get(m.towing, 'Mover').target = null;
           m.target = nearestLive(w, p); // 연결 구역으로 복귀
@@ -82,7 +82,8 @@ NSandbox.register({
           api.log(`${w.get(id, 'Body').label} 회수 완료`, 'ok'); continue;
         }
         const d = dist(p, bp);
-        if (d > 16) { p.x += (bp.x - p.x) * (1 - 16 / d); p.y += (bp.y - p.y) * (1 - 16 / d); }
+        const L = w.get(id, 'Body').r + w.get(t.by, 'Body').r + 4; // 견인 줄 길이 (충돌 여백보다 약간 길게)
+        if (d > L) { p.x += (bp.x - p.x) * (1 - L / d); p.y += (bp.y - p.y) * (1 - L / d); }
       }
     });
 

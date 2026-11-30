@@ -207,5 +207,6 @@
     requestAnimationFrame(t => { state.last = t; frame(t); });
   }
 
-  g.NSandbox = { register, boot, FIXED_DT };
+  // 디버그용: 콘솔에서 NSandbox.world 로 현재 월드 확인
+  g.NSandbox = { register, boot, FIXED_DT, get world() { return state.world; }, state };
 })(window);
