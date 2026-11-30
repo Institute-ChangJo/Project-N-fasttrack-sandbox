@@ -22,12 +22,13 @@ NSandbox.register({
   setup(world, api) {
     const P = api.params;
     world.create({ Pos: { x: 0, y: 0 }, Body: { r: 26, color: '#c9a35b', label: '임페일러' },
-                   Emitter: { kind: 'impaler' }, Selectable: { sel: false },
+                   Emitter: { kind: 'impaler' }, Selectable: { sel: false }, Solid: { mass: 1000 },
                    Mover: { target: null, towing: null, speedKey: 'impalerSpeed' } });
     for (let i = 0; i < 5; i++) {
       world.create({
         Pos: { x: -60 + i * 30, y: 60 }, Body: { r: 8, color: '#6fc3ff', label: 'D' + (i + 1) },
         Mover: { target: null, towing: null, speedKey: 'droneSpeed' }, Receiver: { linked: true }, Selectable: { sel: false },
+        Solid: { mass: 1 },
       });
     }
 
@@ -52,7 +53,7 @@ NSandbox.register({
           rcv.linked = now;
           const name = w.get(id, 'Body').label;
           api.log(now ? `${name} 신호 복구` : `${name} 신호 두절 — 마지막 명령만 수행`, now ? 'ok' : 'warn');
-          if (now && towed) { w.get(towed.by, 'Mover').towing = null; w.remove(id, 'Towed'); api.log(`${name} 회수 완료`, 'ok'); }
+
         }
       }
     });
@@ -73,6 +74,13 @@ NSandbox.register({
       }
       for (const [id, t, p] of w.query('Towed', 'Pos')) {
         const bp = w.get(t.by, 'Pos'); if (!bp) { w.remove(id, 'Towed'); continue; }
+        // 견인 드론이 복귀 지점에 도착했고 견인 대상이 신호권 안이면 회수 완료
+        // (신호 경계에서 바로 놓으면 충돌로 밀려나 다시 두절되는 문제 방지)
+        const tm = w.get(t.by, 'Mover');
+        if (!tm.target && w.get(id, 'Receiver')?.linked) {
+          tm.towing = null; w.remove(id, 'Towed');
+          api.log(`${w.get(id, 'Body').label} 회수 완료`, 'ok'); continue;
+        }
         const d = dist(p, bp);
         if (d > 16) { p.x += (bp.x - p.x) * (1 - 16 / d); p.y += (bp.y - p.y) * (1 - 16 / d); }
       }
@@ -84,9 +92,19 @@ NSandbox.register({
         const sp = P[m.speedKey] * (m.towing && w.has(m.towing, 'Towed') ? P.towSpeedMul : 1);
         const dx = m.target.x - p.x, dy = m.target.y - p.y, d = Math.hypot(dx, dy);
         if (d < 2) { m.target = null; continue; }
+        // 막힘 판정: 목적지 근처에서 0.5초 동안 거의 못 움직이면 도착 처리 (서로 밀며 진동하는 것 방지)
+        // (lastD = 지난 프레임 시작 시점 거리 → 충돌로 밀려난 것까지 반영된 실제 진척도)
+        if (m.lastD !== undefined && m.lastD - d < sp * dt * 0.1 && d < w.get(id, 'Body').r * 4) {
+          m.stuck = (m.stuck || 0) + dt;
+          if (m.stuck > 0.5) { m.target = null; m.stuck = 0; m.lastD = undefined; continue; }
+        } else m.stuck = 0;
+        m.lastD = d;
         const s = Math.min(d, sp * dt); p.x += dx / d * s; p.y += dy / d * s;
       }
     });
+
+    // 겹침 방지 (이동 후 마지막에 실행)
+    world.system('collision', w => NPhys.separation(w));
   },
 
   onMouseUp(world, api, e, start) {
@@ -101,13 +119,17 @@ NSandbox.register({
       const sel = world.query('Selectable', 'Mover').filter(r => r[1].sel);
       // 두절 유닛을 우클릭했는가?
       const hit = world.query('Receiver', 'Pos').find(([id, r, p]) => !r.linked && dist(p, m) < 12);
+      const movers = [];
       for (const [id, , mv] of sel) {
         const name = world.get(id, 'Body').label, rcv = world.get(id, 'Receiver');
         // 임페일러는 Receiver가 없음 = 신호와 무관하게 항상 명령 가능, 견인은 하지 않음
         if (rcv && !rcv.linked) { api.log(`${name}: 명령 불가 (신호 두절)`, 'warn'); continue; }
         if (rcv && hit && hit[0] !== id) { mv.towing = hit[0]; mv.target = { ...world.get(hit[0], 'Pos') }; }
-        else { mv.towing = null; mv.target = { x: m.x, y: m.y }; }
+        else { mv.towing = null; movers.push([id, mv]); }
       }
+      // 여러 유닛이 같은 지점으로 가면 목적지를 겹치지 않게 분산
+      const spots = NPhys.spreadTargets({ x: m.x, y: m.y }, movers.map(([id]) => world.get(id, 'Body').r));
+      movers.forEach(([, mv], i) => { mv.target = spots[i]; mv.stuck = 0; mv.lastD = undefined; });
     }
   },
 
@@ -116,7 +138,8 @@ NSandbox.register({
     if (k === 'b') {
       const n = world.query('Emitter').filter(r => r[1].kind === 'beacon').length;
       if (n >= api.params.maxBeacons) return api.log('신호기 최대 수 도달', 'warn');
-      world.create({ Pos: { x: m.x, y: m.y }, Body: { r: 7, color: '#9be37b', label: 'B' }, Emitter: { kind: 'beacon' } });
+      world.create({ Pos: { x: m.x, y: m.y }, Body: { r: 7, color: '#9be37b', label: 'B' }, Emitter: { kind: 'beacon' },
+                     Solid: { mass: Infinity } });
       api.log(`신호기 설치 (${n + 1}/${api.params.maxBeacons})`);
     }
     if (k === 'x') {
@@ -161,8 +184,16 @@ NSandbox.register({
 });
 
 function dist(a, b) { return Math.hypot(a.x - b.x, a.y - b.y); }
+// 가장 가까운 신호권의 '안쪽 지점'(반경의 절반 위치)을 반환 — 중심으로 가면 임페일러 본체와 부딪힘
 function nearestLive(w, p) {
   let best = null, bd = Infinity;
-  for (const l of w.liveEmitters || []) { const d = dist(l.p, p); if (d < bd) { bd = d; best = { x: l.p.x, y: l.p.y }; } }
+  for (const l of w.liveEmitters || []) {
+    const d = dist(l.p, p) - l.r;
+    if (d < bd) {
+      bd = d;
+      const k = (l.r * 0.5) / (dist(l.p, p) || 1);
+      best = { x: l.p.x + (p.x - l.p.x) * k, y: l.p.y + (p.y - l.p.y) * k };
+    }
+  }
   return best;
 }
