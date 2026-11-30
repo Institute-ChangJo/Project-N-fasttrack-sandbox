@@ -1,0 +1,27 @@
+# Project N — 패스트트랙 샌드박스
+
+유닛·기능을 웹에서 빠르게 붙여 보고 운용 재미를 검증하는 테스트 베드.
+의존성 없음(바닐라 JS + Canvas), 빌드 없음.
+
+## 실행
+- `index.html`을 더블클릭해서 브라우저로 열면 끝.
+- 또는 `python -m http.server` 후 http://localhost:8000
+- 주소 뒤 `#씬id` 로 특정 씬 바로 열기 (예: `index.html#signal-range`)
+
+## 구조
+```
+core/ecs.js      최소 ECS (Entity=id, Component=Map, System=함수) — DOTS 설계와 개념 맞춤
+core/engine.js   고정 60Hz 루프, 배속/일시정지, 카메라, 선택 드래그, 파라미터 슬라이더 자동 생성, 로그
+scenes/*.js      테스트 씬 1개 = 파일 1개
+```
+
+## 공통 조작
+Space 일시정지 · 0/1/2/3 배속(0.25/1/2/4) · WASD·휠 드래그 카메라 · 휠 줌 · R 리셋
+
+## 씬 추가
+1. `scenes/새씬.js` 에 `NSandbox.register({ id, title, desc, params, setup, draw, ... })`
+2. `index.html` 에 `<script src="scenes/새씬.js"></script>` 한 줄 추가
+`params` 에 적은 값은 우측 패널에 슬라이더/체크박스로 자동 노출되고, 실행 중에 바로 반영된다.
+
+## 씬 목록
+- `#1 signal-range` — 신호기 범위, 체인 중계, 두절 유닛은 마지막 명령만 수행 후 명령 불가, 드론 견인 회수
