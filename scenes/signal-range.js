@@ -14,11 +14,12 @@
 
   NSandbox.register({
     id: 'signal-range',
-    title: '#1 신호기 범위 · 회수/폐기 · 재생산',
+    title: '#1 신호기 범위 · 회수/폐기 · 재생산 · 전체 이동',
     desc: `
       <b>클릭/드래그</b> 선택 · <b>우클릭</b> 이동 · 유닛 하나를 클릭하면 하단 바에 정보 표시<br>
       신호 두절 유닛 클릭 → 하단 바에서 <b>회수</b>(수송 드론 출동) / <b>폐기</b>(자폭)<br>
       사이드바 <b>재생산</b>으로 허용 개수만큼 다시 생산 (임페일러 옆에 생성)<br>
+      <b>임페일러 클릭</b> → 하단 바에서 전체 이동 모드 전환: <b>체인 시프트</b>(기본, 드론 외 유닛이 함께 이동) / <b>관성 항행</b>(임페일러 단독)<br>
       <b>Space</b> 일시정지 · <b>0/1/2/3</b> 배속 · <b>WASD/휠 드래그</b> 카메라 · <b>R</b> 리셋`,
     params: {
       impalerRange: { label: '임페일러 신호 반경', value: 220, min: 50, max: 600, step: 10 },
@@ -37,7 +38,8 @@
       world.fx = [];
       world.create({ Pos: { x: 0, y: 0 }, Body: { r: 26, color: '#c9a35b', label: '임페일러' },
                      Unit: { type: 'impaler' }, Emitter: {}, Selectable: { sel: false }, Solid: { mass: 1000 },
-                     Mover: { target: null, speedKey: 'impalerSpeed' } });
+                     Mover: { target: null, speedKey: 'impalerSpeed' },
+                     Nav: { mode: 'chain', chained: [], snapT: 0 } }); // 전체 이동: chain=체인 시프트(기본), inertia=관성 항행
       // 시작 상태: 수송 드론 5/5, 신호기 2/3
       for (let i = 0; i < 5; i++) spawn(world, 'drone', { x: -60 + i * 30, y: 60 });
       spawn(world, 'beacon', { x: 190, y: -20 });
@@ -99,6 +101,7 @@
       // --- 이동 ---
       world.system('move', (w, dt) => {
         for (const [id, m, p] of w.query('Mover', 'Pos')) {
+          m.step = null;
           if (!m.target) continue;
           const towingNow = m.towing && w.has(m.towing, 'Towed');
           const sp = P[m.speedKey] * (towingNow ? P.towSpeedMul : 1);
@@ -111,6 +114,27 @@
           } else m.stuck = 0;
           m.lastD = d;
           const s = Math.min(d, sp * dt); p.x += dx / d * s; p.y += dy / d * s;
+          m.step = { x: dx / d * s, y: dy / d * s };
+        }
+      });
+
+      // --- 전체 이동(체인 시프트): 임페일러가 움직이는 동안 드론을 제외한 유닛이 체인으로 결속되어 함께 이동 ---
+      world.system('chain', (w, dt) => {
+        const imp = impaler(w); if (!imp) return;
+        const nav = w.get(imp, 'Nav'), m = w.get(imp, 'Mover');
+        const moving = !!m.step;
+        if (nav.mode === 'chain' && moving) {
+          if (!nav.chained.length) { // 결속 시작
+            nav.chained = w.query('Unit').filter(([id, u]) => u.type !== 'drone' && u.type !== 'impaler' && !w.has(id, 'Towed')).map(r => r[0]);
+            nav.snapT = 0;
+            for (const id of nav.chained) { const um = w.get(id, 'Mover'); um.target = null; um.lastD = undefined; }
+            if (nav.chained.length) api.log(`체인 시프트 — ${nav.chained.length}기 결속`);
+          }
+          nav.snapT += dt;
+          nav.chained = nav.chained.filter(id => w.alive.has(id) && !w.has(id, 'Towed'));
+          for (const id of nav.chained) { const p = w.get(id, 'Pos'); p.x += m.step.x; p.y += m.step.y; }
+        } else if (nav.chained.length) { // 정지하거나 관성 항행으로 전환 → 해제
+          api.log(`체인 해제 — ${nav.chained.length}기`); nav.chained = [];
         }
       });
 
@@ -140,6 +164,7 @@
           if (rcv && !rcv.linked) { api.log(`${label(world, id)}: 명령 불가 (신호 두절)`, 'warn'); continue; }
           if (mv.mode === 'recover') { api.log(`${label(world, id)}: 회수 모드 중 — 명령 불가`, 'warn'); continue; }
           if (world.has(id, 'Towed')) continue;
+          if (isChained(world, id)) { api.log(`${label(world, id)}: 체인 결속 중 — 명령 불가`, 'warn'); continue; }
           movers.push([id, mv]);
         }
         const spots = NPhys.spreadTargets({ x: m.x, y: m.y }, movers.map(([id]) => world.get(id, 'Body').r));
@@ -162,6 +187,19 @@
         c.strokeStyle = m.mode === 'recover' ? 'rgba(255,179,107,0.6)' : 'rgba(127,209,255,0.35)';
         c.setLineDash(m.mode === 'recover' ? [4, 3] : []);
         c.beginPath(); c.moveTo(p.x, p.y); c.lineTo(m.target.x, m.target.y); c.stroke(); c.setLineDash([]);
+      }
+      { // 체인 시프트 결속선: 0.2초 동안 임페일러에서 뻗어 나가 달라붙음
+        const imp = impaler(world);
+        const nav = imp && world.get(imp, 'Nav');
+        if (nav?.chained.length) {
+          const ip = world.get(imp, 'Pos'), k = Math.min(1, nav.snapT / 0.2);
+          c.strokeStyle = 'rgba(201,163,91,0.8)'; c.lineWidth = 2; c.setLineDash([3, 3]);
+          for (const id of nav.chained) {
+            const p = world.get(id, 'Pos'); if (!p) continue;
+            c.beginPath(); c.moveTo(ip.x, ip.y); c.lineTo(ip.x + (p.x - ip.x) * k, ip.y + (p.y - ip.y) * k); c.stroke();
+          }
+          c.setLineDash([]);
+        }
       }
       for (const [id, t, p] of world.query('Towed', 'Pos')) { // 견인 줄
         const bp = world.get(t.by, 'Pos'); if (!bp) continue;
@@ -278,9 +316,10 @@
   // ---------- 하단 바: 선택 유닛 정보 ----------
   function updateBottomBar(world, api) {
     const bar = api.bottomUI;
-    const sel = world.query('Selectable', 'Unit').filter(r => r[1].sel && r[2].type !== 'impaler');
+    const sel = world.query('Selectable', 'Unit').filter(r => r[1].sel);
     if (sel.length !== 1) { if (barSig) { bar.hidden = true; bar.innerHTML = ''; barSig = ''; } return; }
     const id = sel[0][0], type = sel[0][2].type;
+    if (type === 'impaler') return impalerBar(world, api, id);
     const lost = !world.get(id, 'Receiver').linked;
     const beingRecovered = world.has(id, 'Towed') || world.query('Mover').some(r => r[1].mode === 'recover' && r[1].towing === id);
     const recovering = world.get(id, 'Mover').mode === 'recover';
@@ -302,7 +341,26 @@
     }
   }
 
+  // 임페일러 하단 바: 전체 이동 모드 전환
+  function impalerBar(world, api, id) {
+    const bar = api.bottomUI, nav = world.get(id, 'Nav');
+    const sig = ['imp', id, nav.mode, nav.chained.length].join('|');
+    if (sig === barSig) return;
+    barSig = sig; bar.hidden = false;
+    bar.innerHTML = `<span class="uname">임페일러</span>
+      <span class="ustat">전체 이동 · ${nav.mode === 'chain' ? '체인 시프트' : '관성 항행'}${nav.chained.length ? ` · ${nav.chained.length}기 결속 중` : ''}</span>`;
+    for (const [mode, name, tip] of [['chain', '체인 시프트', '드론을 제외한 유닛을 체인으로 묶어 함께 이동'],
+                                      ['inertia', '관성 항행', '임페일러만 단독 이동']]) {
+      const b = document.createElement('button'); b.textContent = name; b.title = tip;
+      if (nav.mode === mode) b.className = 'active';
+      b.onclick = () => { if (nav.mode !== mode) { nav.mode = mode; api.log(`항행 모드: ${name}`); } barSig = ''; };
+      bar.append(b);
+    }
+  }
+
   // ---------- 유틸 ----------
+  function impaler(w) { return w.query('Unit').find(r => r[1].type === 'impaler')?.[0]; }
+  function isChained(w, id) { const imp = impaler(w); return !!imp && w.get(imp, 'Nav').chained.includes(id); }
   function label(w, id) { const u = w.get(id, 'Unit'), b = w.get(id, 'Body'); return b ? `${TYPES[u.type]?.name || ''} ${b.label}`.trim() : '?'; }
   function dist(a, b) { return Math.hypot(a.x - b.x, a.y - b.y); }
   // 가장 가까운 신호권의 안쪽 지점(반경 절반 위치) — 중심으로 가면 임페일러 본체와 부딪힘
