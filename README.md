@@ -21,7 +21,7 @@ Space 일시정지 · 0/1/2/3 배속(0.25/1/2/4) · WASD·휠 드래그 카메�
 
 ## 씬 추가
 1. `scenes/새씬.js` 에 `NSandbox.register({ id, title, desc, params, setup, draw, ... })`
-2. `index.html` 에 `<script src="scenes/새씬.js"></script>` 한 줄 추가
+2. `index.html` 의 `FILES` 목록에 `'scenes/새씬.js'` 한 줄 추가
 `params` 에 적은 값은 우측 패널에 슬라이더/체크박스로 자동 노출되고, 실행 중에 바로 반영된다.
 
 ## 씬 목록

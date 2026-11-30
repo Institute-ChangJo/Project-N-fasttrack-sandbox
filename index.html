@@ -34,11 +34,21 @@
     <div id="log"></div>
   </aside>
 </div>
-<script src="core/ecs.js"></script>
-<script src="core/engine.js"></script>
-<script src="core/physics.js"></script>
-<!-- 테스트 씬: 새 씬은 scenes/ 에 만들고 여기 한 줄 추가 -->
-<script src="scenes/signal-range.js"></script>
-<script>NSandbox.boot();</script>
+<script>
+// GitHub Pages는 JS를 10분간 캐시함 → 새로고침만 해도 최신 코드가 뜨도록 매번 쿼리를 붙여 불러온다.
+// 새 씬은 scenes/ 에 만들고 아래 목록에 한 줄 추가.
+const FILES = [
+  'core/ecs.js', 'core/engine.js', 'core/physics.js',
+  'scenes/signal-range.js',
+];
+(async () => {
+  const v = Date.now();
+  for (const f of FILES) await new Promise((ok, fail) => {
+    const s = document.createElement('script'); s.src = f + '?v=' + v;
+    s.onload = ok; s.onerror = () => fail(new Error('로드 실패: ' + f)); document.body.append(s);
+  });
+  NSandbox.boot();
+})();
+</script>
 </body>
 </html>
