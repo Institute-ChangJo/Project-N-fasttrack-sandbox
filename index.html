@@ -21,15 +21,28 @@
   .param input[type=range] { grid-column: 1 / -1; width: 100%; }
   .param b { color: #7fd1ff; font-weight: 500; }
   #log { flex: 1; overflow: auto; padding: 8px 12px; font: 11px/1.5 monospace; min-height: 0; }
+  #scene-ui:empty { display: none; }
+  #scene-ui .row { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+  #scene-ui .row .name { flex: 1; } #scene-ui .row .cnt { color: #7fd1ff; font-variant-numeric: tabular-nums; }
+  button:disabled { opacity: .4; cursor: default; } button:not(:disabled) { cursor: pointer; }
+  button:not(:disabled):hover { background: #202634; }
+  button.danger { border-color: #7a2f2f; color: #ffb0b0; }
+  #bottom-bar { position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%);
+    display: flex; align-items: center; gap: 14px; padding: 10px 16px; min-width: 320px;
+    background: rgba(13,15,20,.92); border: 1px solid #2a3140; border-radius: 6px; }
+  #bottom-bar[hidden] { display: none; }
+  #bottom-bar .uname { font-weight: 600; color: #fff; } #bottom-bar .ustat { flex: 1; color: #97a1b3; }
+  #bottom-bar .lost { color: #ff8a8a; } #bottom-bar .rec { color: #ffb36b; }
   .logline.warn { color: #ffb36b; } .logline.ok { color: #8fe3b0; }
 </style>
 </head>
 <body>
 <div id="app">
-  <div id="stage"><canvas id="view"></canvas><div id="stats"></div></div>
+  <div id="stage"><canvas id="view"></canvas><div id="stats"></div><div id="bottom-bar" hidden></div></div>
   <aside>
     <header><select id="scene-select"></select><button id="btn-reset" title="R">리셋</button></header>
     <section><h1 id="scene-title"></h1><div id="scene-desc"></div></section>
+    <section id="scene-ui"></section>
     <section id="params"></section>
     <div id="log"></div>
   </aside>

@@ -24,6 +24,8 @@
 
   // ---------- 씬 로드 ----------
   function loadScene(id) {
+    state.scene?.teardown?.(state.world, api);
+    ui.sideUI.innerHTML = ''; ui.bottomUI.innerHTML = ''; ui.bottomUI.hidden = true;
     const scene = scenes.find(s => s.id === id) || scenes[0];
     state.scene = scene;
     state.world = new NECS.World();
@@ -73,6 +75,8 @@
     get mouse() { return state.mouse; },
     get cam() { return state.cam; },
     keys: state.keys,
+    get sideUI() { return ui.sideUI; },     // 사이드바의 씬 전용 영역 (버튼, 카운터 등)
+    get bottomUI() { return ui.bottomUI; }, // 화면 하단 바 (선택 유닛 정보 등)
     log(msg, cls = '') {
       const line = document.createElement('div');
       line.className = 'logline ' + cls;
@@ -195,6 +199,7 @@
       title: document.getElementById('scene-title'), desc: document.getElementById('scene-desc'),
       params: document.getElementById('params'), log: document.getElementById('log'),
       stats: document.getElementById('stats'), select: document.getElementById('scene-select'),
+      sideUI: document.getElementById('scene-ui'), bottomUI: document.getElementById('bottom-bar'),
     };
     for (const s of scenes) {
       const o = document.createElement('option'); o.value = s.id; o.textContent = s.title; ui.select.append(o);
