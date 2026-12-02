@@ -1,295 +1,890 @@
-// 테스트 씬 #2 — 지형 생성 · 임페일러 굴착 이동
+// 테스트 씬 #2 — 지형 · 굴착 이동 · 채굴 드릴쉽 · 채굴 로켓 · 연료/회수 · 신호기
 // 기획 근거
-// - 지형: 맵 곳곳에 돌 뭉치(암반 덩어리)가 생성된다
-// - 임페일러: 짧은 연필 모양. 뾰족한 앞부분이 드릴, 뒤쪽이 몸통
-// - 이동: 드릴 방향을 목적지로 먼저 맞춘 뒤 직진. 직진하면서 앞의 암반을 뚫는다
+// - 지형: 맵 곳곳에 돌 뭉치(암반)가 생성되고, 일부는 광물이 섞인 광맥
+// - 임페일러: 짧은 연필 모양의 거대한 굴착선. 드릴 방향을 목적지로 맞춘 뒤 직진하며 암반을 뚫음
+// - 채굴 드릴쉽: 작은 굴착선. 같은 방식으로 뚫으며 이동하고 광물을 캐서 임페일러로 운반.
+//   연료 효율이 높아 오래 쓰지만, 연료가 바닥나면 멈추고 수송 드론이 회수해야 함
+// - 채굴 로켓: 설치해 두었다가 발사해 일직선 터널을 빠르게 뚫음. 한 번 발사하면 연료를 전부 소모하고
+//   터널 끝에 멈추며, 수송 드론이 회수해야 함
+// - 회수된 드릴쉽·로켓은 임페일러에서 연료 주입을 받아야 재사용 가능. 주입 중에는 상호작용 불가
+// - 신호기: #1과 동일 (체인 중계, 두절 유닛은 마지막 명령만 수행 후 명령 불가 → 회수/폐기)
+//   단, 채굴 드릴쉽은 신호가 닿지 않아도 명령 가능. 임페일러는 신호와 무관
+// - 땅이 파일 때마다 작은 '톡' 효과음
 // 가정(기획 미정 부분)
-// - 드릴이 암반에 닿아 있는 동안 전진 속도가 느려진다 (굴착 속도 배율)
-// - 제자리 선회 중 선체가 암반에 걸리면 걸린 부분을 갈아내며 느리게 돈다 (갇히지 않도록)
-// - 암반은 모두 같은 단단함
+// - 드릴이 암반에 닿아 있는 동안 전진이 느려지고, 선회 중 선체가 걸리면 걸린 부분을 갈아내며 느리게 돎
+// - 암반은 모두 같은 단단함. 광물 칸을 뚫으면 드릴쉽은 적재, 임페일러는 바로 저장
+// - 드릴쉽은 적재량이 차면 임페일러로 돌아와 하역하고, 그때 연료도 주입받은 뒤 다시 채굴하러 감
+// - 수송 드론·신호기는 비행 유닛이라 지형에 막히지 않음. 견인되는 유닛도 들려서 지형 위로 이동
+// - 로켓이 뚫은 광물은 회수되지 않음. 설치한 로켓은 옮길 수 없고 조준만 가능
 (function () {
-  const CELL = 8;          // 지형 칸 크기(px)
-  const N = 400;           // 맵 한 변 칸 수 → 3200px
-  const HALF = N * CELL / 2;
-  const EMPTY = 0, ROCK = 1, DUG = 2;
+  const CELL = 8, N = 400, HALF = N * CELL / 2;
+  const EMPTY = 0, ROCK = 1, DUG = 2, ORE = 3;
+  const solid = v => v === ROCK || v === ORE;
 
-  // 임페일러 선체(연필) — 로컬 좌표, +x가 드릴 방향. 회전 중심 = 원점
-  const HULL = { tail: -30, bodyEnd: 12, tip: 40, hw: 16 };
+  // 굴착 유닛 선체(연필) — 로컬 좌표, +x가 드릴 방향
+  const KINDS = {
+    impaler: { hull: { tail: -60, bodyEnd: 24, tip: 82, hw: 30 }, r: 58,
+               speedKey: 'impalerSpeed', drillKey: 'drillMul', turnKey: 'turnRate', body: '#c9a35b', stripe: '#b08a45' },
+    ship:    { hull: { tail: -14, bodyEnd: 5, tip: 19, hw: 8 }, r: 14,
+               speedKey: 'shipSpeed', drillKey: 'shipDrillMul', turnKey: 'shipTurnRate', body: '#7fa8c9', stripe: '#6a92b3' },
+  };
+  const FLYERS = {
+    drone:  { r: 8, color: '#6fc3ff', speedKey: 'droneSpeed',  mass: 1, maxKey: 'maxDrones',  prefix: 'D' },
+    beacon: { r: 7, color: '#9be37b', speedKey: 'beaconSpeed', mass: 3, maxKey: 'maxBeacons', prefix: 'S' },
+  };
+  const NAMES = { impaler: '임페일러', ship: '드릴쉽', rocket: '로켓', drone: '수송 드론', beacon: '신호기' };
+  const MINE_RADIUS = 160; // 채굴 지점에서 광물을 찾는 반경
 
   let grid, shade, img, off, octx, dirty = true;
   let seed = (Math.random() * 1e9) | 0;
-  let barSig = '';
+  let barSig = '', serial = {}, placing = false;
 
   NSandbox.register({
     id: 'terrain-drill',
-    title: '#2 지형 생성 · 굴착 이동',
+    title: '#2 지형 · 굴착 · 드릴쉽 · 로켓 · 연료 · 신호기',
     desc: `
-      <b>클릭</b> 임페일러 선택 · <b>우클릭</b> 이동 명령<br>
-      임페일러는 <b>드릴(뾰족한 앞부분) 방향을 목적지로 맞춘 뒤 직진</b>하며, 앞을 막는 돌 뭉치를 뚫고 지나간다<br>
-      사이드바 <b>지형 재생성</b>으로 새 지형 · 밀도/뭉치 크기 슬라이더는 같은 지형 시드로 바로 다시 생성<br>
+      <b>클릭/드래그</b> 선택 · <b>우클릭</b> 이동 명령 · 유닛 하나를 클릭하면 하단 바에 정보 표시<br>
+      임페일러·드릴쉽은 <b>드릴 방향을 맞춘 뒤 직진</b>하며 암반을 뚫는다 (신호기·수송 드론은 비행)<br>
+      <b>드릴쉽 선택 후 광맥(청록색) 우클릭</b> → 채굴. 적재가 차면 임페일러로 돌아와 하역·연료 주입 후 다시 채굴<br>
+      <b>[로켓 설치]</b> → 임페일러 주변 빈 땅 클릭. 로켓 선택 후 <b>우클릭 조준</b>, <b>[발사]/F</b><br>
+      연료가 바닥난 드릴쉽·발사한 로켓·신호 두절 유닛 → 하단 바 <b>[회수]</b>(수송 드론) / <b>[폐기]</b><br>
+      회수된 드릴쉽·로켓은 임페일러에서 <b>연료 주입</b> (주입 중 명령 불가) · 드릴쉽은 신호 없이도 명령 가능<br>
       <b>Space</b> 일시정지 · <b>0/1/2/3</b> 배속 · <b>WASD/휠 드래그</b> 카메라 · <b>R</b> 리셋(같은 지형)`,
     params: {
+      sfxOn:        { label: '굴착 효과음', value: true },
+      sfxVolume:    { label: '효과음 볼륨',                      value: 0.3, min: 0, max: 1, step: 0.05 },
+      sfxInterval:  { label: '효과음 최소 간격 (초)',            value: 0.06, min: 0.02, max: 0.3, step: 0.01 },
       rockDensity:  { label: '돌 뭉치 밀도 (1000px² 당 개수)', value: 7, min: 0, max: 30, step: 0.5, onChange: regenSame },
       clumpSize:    { label: '돌 뭉치 크기 (반경 px)',          value: 70, min: 20, max: 250, step: 5, onChange: regenSame },
-      impalerSpeed: { label: '임페일러 속도',                    value: 35, min: 5, max: 150, step: 5 },
-      drillMul:     { label: '굴착 중 속도 배율',                value: 0.35, min: 0.05, max: 1, step: 0.05 },
-      turnRate:     { label: '선회 속도 (도/초)',                value: 45, min: 5, max: 180, step: 5 },
+      oreAmount:    { label: '광맥 비율 (암반 중)',             value: 0.2, min: 0, max: 1, step: 0.05, onChange: regenSame },
+      impalerRange: { label: '임페일러 신호 반경',               value: 300, min: 50, max: 800, step: 10 },
+      beaconRange:  { label: '신호기 반경',                      value: 160, min: 40, max: 500, step: 10 },
+      impalerSpeed: { label: '임페일러 속도',                    value: 30, min: 5, max: 150, step: 5 },
+      drillMul:     { label: '임페일러 굴착 중 속도 배율',       value: 0.35, min: 0.05, max: 1, step: 0.05 },
+      turnRate:     { label: '임페일러 선회 속도 (도/초)',       value: 30, min: 5, max: 180, step: 5 },
       turnGrindMul: { label: '암반에 걸린 선회 속도 배율',       value: 0.25, min: 0.05, max: 1, step: 0.05 },
+      shipSpeed:    { label: '드릴쉽 속도',                      value: 70, min: 10, max: 250, step: 5 },
+      shipDrillMul: { label: '드릴쉽 굴착 중 속도 배율',         value: 0.3, min: 0.05, max: 1, step: 0.05 },
+      shipTurnRate: { label: '드릴쉽 선회 속도 (도/초)',         value: 120, min: 10, max: 360, step: 10 },
+      shipCargo:    { label: '드릴쉽 적재량 (광물 칸)',          value: 20, min: 1, max: 100 },
+      shipFuel:     { label: '드릴쉽 연료 탱크',                 value: 100, min: 10, max: 500, step: 10 },
+      shipBurn:     { label: '드릴쉽 연료 소모 (초당, 이동 중)', value: 0.6, min: 0, max: 10, step: 0.1 },
+      shipBurnDrill:{ label: '드릴쉽 굴착 중 연료 소모 배율',    value: 2.5, min: 1, max: 10, step: 0.5 },
+      injectRate:   { label: '드릴쉽 연료 주입 속도 (초당)',     value: 25, min: 1, max: 200 },
+      rocketRange:  { label: '로켓 사거리',                      value: 700, min: 100, max: 2000, step: 50 },
+      rocketSpeed:  { label: '로켓 속도',                        value: 350, min: 50, max: 1000, step: 25 },
+      rocketBore:   { label: '로켓 터널 반폭',                   value: 14, min: 4, max: 40 },
+      rocketRefuel: { label: '로켓 연료 주입 시간 (초)',         value: 6, min: 0.5, max: 30, step: 0.5 },
+      installRange: { label: '로켓 설치 가능 거리 (임페일러로부터)', value: 260, min: 80, max: 600, step: 10 },
+      droneSpeed:   { label: '수송 드론 속도',                   value: 90, min: 20, max: 300, step: 5 },
+      beaconSpeed:  { label: '신호기 이동 속도',                 value: 50, min: 10, max: 200, step: 5 },
+      towSpeedMul:  { label: '견인 중 속도 배율',                value: 0.6, min: 0.1, max: 1, step: 0.05 },
+      maxShips:     { label: '드릴쉽 허용 개수',                 value: 2, min: 1, max: 8 },
+      maxRockets:   { label: '로켓 허용 개수',                   value: 3, min: 1, max: 10 },
+      maxBeacons:   { label: '신호기 허용 개수',                 value: 3, min: 1, max: 12 },
+      maxDrones:    { label: '수송 드론 허용 개수',              value: 5, min: 1, max: 12 },
     },
 
     setup(world, api) {
       const P = api.params;
-      barSig = '';
+      barSig = ''; serial = {}; placing = false;
       world.fx = [];
-      world.stats = { dug: 0 };
+      world.stats = { dug: 0, ore: 0, rockPct: 0, orePct: 0 };
       grid = new Uint8Array(N * N); shade = new Uint8Array(N * N);
       off = document.createElement('canvas'); off.width = off.height = N;
       octx = off.getContext('2d'); img = octx.createImageData(N, N);
 
-      world.create({ Pos: { x: 0, y: 0 }, Body: { label: '임페일러' }, Unit: { type: 'impaler' },
-                     Selectable: { sel: true },
-                     Drill: { ang: 0, target: null, state: 'idle', drilling: false, grinding: false } });
+      world.create({ Pos: { x: 0, y: 0 }, Body: { r: KINDS.impaler.r, label: '임페일러' }, Unit: { type: 'impaler' },
+                     Selectable: { sel: false }, Solid: { mass: 1000 }, Emitter: {},
+                     Drill: { kind: 'impaler', ang: 0, target: null, state: 'idle', drilling: false, grinding: false } });
       generate(world, P);
+      // 시작 상태: 드릴쉽 2/2, 수송 드론 5/5, 신호기 2/3, 로켓 0/3
+      spawnShip(world, { x: -95, y: -55 }); spawnShip(world, { x: -95, y: 55 });
+      for (let i = 0; i < 5; i++) spawnFlyer(world, 'drone', { x: -60 + i * 30, y: 95 });
+      spawnFlyer(world, 'beacon', { x: 240, y: -40 });
+      spawnFlyer(world, 'beacon', { x: 390, y: -40 });
       buildSidebar(world, api);
+
+      // --- 신호 전파 (#1과 동일): 임페일러에서 BFS, 연결된 신호기만 중계 ---
+      world.system('signal', w => {
+        const ems = w.query('Emitter', 'Pos', 'Unit').map(([id, , p, u]) =>
+          ({ id, p, r: u.type === 'impaler' ? P.impalerRange : P.beaconRange, root: u.type === 'impaler' }));
+        const live = ems.filter(e => e.root), pending = ems.filter(e => !e.root);
+        for (let i = 0; i < live.length; i++)
+          for (let j = pending.length - 1; j >= 0; j--)
+            if (dist(live[i].p, pending[j].p) <= live[i].r) live.push(...pending.splice(j, 1));
+        const liveIds = new Set(live.map(l => l.id));
+        w.liveEmitters = live;
+        for (const [id, rcv, p, u] of w.query('Receiver', 'Pos', 'Unit')) {
+          const now = u.type === 'beacon' ? liveIds.has(id) : live.some(l => dist(l.p, p) <= l.r);
+          if (now !== rcv.linked) {
+            rcv.linked = now;
+            if (u.type === 'ship') api.log(now ? `${label(w, id)} 신호 복구` : `${label(w, id)} 신호권 밖 — 드릴쉽은 계속 명령 가능`, now ? 'ok' : '');
+            else api.log(now ? `${label(w, id)} 신호 복구` : `${label(w, id)} 신호 두절 — 마지막 명령만 수행`, now ? 'ok' : 'warn');
+          }
+        }
+      });
+
+      // --- 회수: 수송 드론이 대상에게 가서 견인 ---
+      world.system('recover', w => {
+        for (const [id, m, p] of w.query('Mover', 'Pos')) {
+          if (m.mode !== 'recover') continue;
+          const tp = w.get(m.towing, 'Pos');
+          if (!tp) { endRecover(w, id); api.log(`${label(w, id)} 회수 대상 소실 — 회수 모드 해제`, 'warn'); continue; }
+          if (!w.has(m.towing, 'Towed')) {
+            if (dist(p, tp) < w.get(id, 'Body').r + w.get(m.towing, 'Body').r + 6) {
+              w.add(m.towing, 'Towed', { by: id });
+              const tm = w.get(m.towing, 'Mover'), td = w.get(m.towing, 'Drill');
+              if (tm) tm.target = null; if (td) { td.target = null; td.state = 'idle'; }
+              m.target = towDest(w, m.towing, p);
+              api.log(`${label(w, id)} → ${label(w, m.towing)} 견인 시작${needsFuel(w, m.towing) ? ' (임페일러로)' : ''}`);
+            } else m.target = { x: tp.x, y: tp.y };
+          }
+        }
+        const imp = impaler(w), ip = imp && w.get(imp, 'Pos');
+        for (const [id, t, p] of w.query('Towed', 'Pos')) {
+          const bp = w.get(t.by, 'Pos'); if (!bp) { w.remove(id, 'Towed'); continue; }
+          const tm = w.get(t.by, 'Mover'), r = w.get(id, 'Body').r;
+          if (needsFuel(w, id)) {
+            // 연료 소진 유닛 → 임페일러 옆에 내려놓고 연료 주입 시작
+            if (ip && dist(p, ip) < KINDS.impaler.r + r + 40) {
+              w.remove(id, 'Towed'); endRecover(w, t.by);
+              api.log(`${label(w, id)} 회수 완료 — 연료 주입 시작`, 'ok');
+              startInject(w, id); continue;
+            }
+            tm.target = towDest(w, id, bp);
+          } else {
+            if (!tm.target && w.get(id, 'Receiver')?.linked) {
+              api.log(`${label(w, id)} 회수 완료`, 'ok');
+              w.remove(id, 'Towed'); endRecover(w, t.by); continue;
+            }
+            if (!tm.target) tm.target = nearestLive(w, bp);
+          }
+          const L = r + w.get(t.by, 'Body').r + 4, d = dist(p, bp);
+          if (d > L) { p.x += (bp.x - p.x) * (1 - L / d); p.y += (bp.y - p.y) * (1 - L / d); }
+        }
+      });
+
+      // --- 연료 주입 (임페일러) ---
+      world.system('inject', (w, dt) => {
+        for (const [id, inj] of w.query('Inject')) {
+          inj.t += dt;
+          const f = w.get(id, 'Fuel');
+          if (w.has(id, 'Rocket')) f.cur = f.max * Math.min(1, inj.t / inj.dur);
+          else f.cur = Math.min(f.max, f.cur + P.injectRate * dt);
+          if (inj.t >= inj.dur || f.cur >= f.max) {
+            f.cur = f.max; w.remove(id, 'Inject');
+            const r = w.get(id, 'Rocket');
+            if (r) { r.state = 'ready'; r.flown = 0; }
+            const mn = w.get(id, 'Miner');
+            if (mn) mn.mode = mn.site ? 'mine' : 'idle';
+            api.log(`${label(w, id)} 연료 주입 완료${r ? ' — 다시 발사 가능' : mn?.site ? ' — 채굴 재개' : ''}`, 'ok');
+          }
+        }
+      });
+
+      // --- 드릴쉽 채굴 루프: 채굴 → 귀환·하역(+연료 주입) → 다시 채굴 ---
+      world.system('mining', w => {
+        const imp = impaler(w), ip = imp && w.get(imp, 'Pos');
+        for (const [id, mn, d, p] of w.query('Miner', 'Drill', 'Pos')) {
+          if (w.has(id, 'Inject') || w.has(id, 'Towed') || w.get(id, 'Fuel').cur <= 0) continue;
+          if (mn.mode === 'mine') {
+            if (mn.cargo >= P.shipCargo) { mn.mode = 'return'; d.target = null; api.log(`${label(w, id)} 적재 완료 — 임페일러로 귀환`); }
+            else if (!d.target) {
+              const ore = nearestOre(mn.site, p);
+              if (ore) d.target = ore;
+              else if (mn.cargo > 0) { mn.mode = 'return'; mn.site = null; api.log(`${label(w, id)} 채굴 지점 고갈 — 남은 광물 싣고 귀환`, 'warn'); }
+              else { mn.mode = 'idle'; mn.site = null; api.log(`${label(w, id)} 채굴 지점에 광물 없음`, 'warn'); }
+            }
+          }
+          if (mn.mode === 'return') {
+            if (!ip) { mn.mode = 'idle'; continue; }
+            if (dist(ip, p) < KINDS.impaler.r + KINDS.ship.r + 14) {
+              w.stats.ore += mn.cargo;
+              api.log(`${label(w, id)} 광물 ${mn.cargo} 하역 (저장 ${w.stats.ore})`, 'ok');
+              mn.cargo = 0; d.target = null; mn.mode = mn.site ? 'mine' : 'idle';
+              if (w.get(id, 'Fuel').cur < w.get(id, 'Fuel').max - 0.5) startInject(w, id);
+            } else d.target = { x: ip.x, y: ip.y };
+          }
+        }
+      });
 
       // --- 굴착 이동: 선회 → 직진 ---
       world.system('drill-move', (w, dt) => {
         for (const [id, d, p] of w.query('Drill', 'Pos')) {
+          const K = KINDS[d.kind];
           d.drilling = d.grinding = false;
-          if (!d.target) { d.state = 'idle'; continue; }
-          const dx = d.target.x - p.x, dy = d.target.y - p.y, dist = Math.hypot(dx, dy);
-          if (dist < 1.5) { d.target = null; d.state = 'idle'; api.log('임페일러 도착', 'ok'); continue; }
+          if (w.has(id, 'Towed') || w.has(id, 'Inject')) { d.state = 'idle'; continue; }
+          const fuel = w.get(id, 'Fuel');
+          if (fuel && fuel.cur <= 0) { d.target = null; d.state = 'idle'; continue; }
+          if (!d.target) { d.state = 'idle'; carveAndCollect(w, id, p, d); continue; }
+          const dx = d.target.x - p.x, dy = d.target.y - p.y, dd = Math.hypot(dx, dy);
+          if (dd < 1.5) { d.target = null; d.state = 'idle'; if (!w.get(id, 'Miner') || w.get(id, 'Miner').mode === 'idle') api.log(`${label(w, id)} 도착`, 'ok'); continue; }
           const want = Math.atan2(dy, dx), diff = wrap(want - d.ang);
           if (Math.abs(diff) > 0.01) {
-            // 1) 선회: 드릴을 목적지 쪽으로
             d.state = 'turn';
-            let step = Math.sign(diff) * Math.min(Math.abs(diff), P.turnRate * Math.PI / 180 * dt);
-            if (rockUnder(p.x, p.y, d.ang + step, () => true)) {
-              step *= P.turnGrindMul; d.grinding = true;
-            }
+            let step = Math.sign(diff) * Math.min(Math.abs(diff), P[K.turnKey] * Math.PI / 180 * dt);
+            if (solidUnder(K.hull, p.x, p.y, d.ang + step, () => true)) { step *= P.turnGrindMul; d.grinding = true; }
             d.ang += step;
           } else {
-            // 2) 직진: 드릴 앞에 암반이 있으면 굴착 속도로
             d.ang = want; d.state = 'go';
-            let s = Math.min(dist, P.impalerSpeed * dt);
+            let s = Math.min(dd, P[K.speedKey] * dt);
             const c = Math.cos(d.ang), sn = Math.sin(d.ang);
-            if (rockUnder(p.x + c * s, p.y + sn * s, d.ang, lx => lx > HULL.bodyEnd - 2)) {
-              s = Math.min(dist, P.impalerSpeed * P.drillMul * dt); d.drilling = true;
+            if (solidUnder(K.hull, p.x + c * s, p.y + sn * s, d.ang, lx => lx > K.hull.bodyEnd - 2)) {
+              s = Math.min(dd, P[K.speedKey] * P[K.drillKey] * dt); d.drilling = true;
             }
             const nx = clamp(p.x + c * s, -HALF + 40, HALF - 40), ny = clamp(p.y + sn * s, -HALF + 40, HALF - 40);
-            if (nx !== p.x + c * s || ny !== p.y + sn * s) { d.target = null; api.log('맵 가장자리 — 정지', 'warn'); }
+            if (nx !== p.x + c * s || ny !== p.y + sn * s) { d.target = null; api.log(`${label(w, id)} 맵 가장자리 — 정지`, 'warn'); }
             p.x = nx; p.y = ny;
           }
-          const n = carve(p.x, p.y, d.ang);
-          w.stats.dug += n;
-          if (n && Math.random() < 0.6) { // 파편
-            const tx = p.x + Math.cos(d.ang) * HULL.tip, ty = p.y + Math.sin(d.ang) * HULL.tip;
-            const a = d.ang + Math.PI + (Math.random() - 0.5) * 2.2, v = 30 + Math.random() * 50;
-            w.fx.push({ x: tx, y: ty, vx: Math.cos(a) * v, vy: Math.sin(a) * v, t: 0, dur: 0.5 + Math.random() * 0.4 });
+          if (fuel) { // 드릴쉽 연료: 움직이는 동안 소모, 굴착·갈아내기 중엔 더 많이
+            fuel.cur = Math.max(0, fuel.cur - P.shipBurn * (d.drilling || d.grinding ? P.shipBurnDrill : 1) * dt);
+            if (fuel.cur <= 0) {
+              d.target = null; d.state = 'idle';
+              const mn = w.get(id, 'Miner'); if (mn && mn.mode === 'return') mn.mode = mn.site ? 'mine' : 'idle';
+              api.log(`${label(w, id)} 연료 고갈 — 정지. 수송 드론 회수 필요`, 'warn');
+            }
           }
+          carveAndCollect(w, id, p, d);
         }
-        for (const f of w.fx) { f.t += dt; f.x += f.vx * dt; f.y += f.vy * dt; f.vx *= 0.94; f.vy *= 0.94; }
+      });
+
+      // --- 비행 이동 (신호기·수송 드론, #1과 동일) ---
+      world.system('fly', (w, dt) => {
+        for (const [id, m, p] of w.query('Mover', 'Pos')) {
+          if (!m.target || w.has(id, 'Towed')) continue;
+          const towingNow = m.towing && w.has(m.towing, 'Towed');
+          const sp = P[m.speedKey] * (towingNow ? P.towSpeedMul : 1);
+          const dx = m.target.x - p.x, dy = m.target.y - p.y, d = Math.hypot(dx, dy);
+          if (d < 2) { m.target = null; m.lastD = undefined; continue; }
+          if (m.lastD !== undefined && m.lastD - d < sp * dt * 0.1 && d < w.get(id, 'Body').r * 4) {
+            m.stuck = (m.stuck || 0) + dt;
+            if (m.stuck > 0.5) { m.target = null; m.stuck = 0; m.lastD = undefined; continue; }
+          } else m.stuck = 0;
+          m.lastD = d;
+          const s = Math.min(d, sp * dt); p.x += dx / d * s; p.y += dy / d * s;
+        }
+      });
+
+      // --- 채굴 로켓 비행: 연료를 전부 쓰며 일직선 굴착 → 터널 끝에서 정지 ---
+      world.system('rocket', (w, dt) => {
+        for (const [id, r, p] of w.query('Rocket', 'Pos')) {
+          if (r.state !== 'flying') continue;
+          const total = P.rocketSpeed * dt, c = Math.cos(r.ang), s = Math.sin(r.ang), f = w.get(id, 'Fuel');
+          for (let moved = 0; moved < total; moved += 4) {
+            const st = Math.min(4, total - moved);
+            p.x += c * st; p.y += s * st; r.flown += st;
+            f.cur = f.max * Math.max(0, 1 - r.flown / P.rocketRange);
+            const n = carveCircle(p.x, p.y, P.rocketBore);
+            if (n) { w.stats.dug += n; sfx.tick(false, 0.8); }
+            if (r.flown >= P.rocketRange || Math.abs(p.x) > HALF - 20 || Math.abs(p.y) > HALF - 20) {
+              r.state = 'spent'; f.cur = 0;
+              w.add(id, 'Selectable', { sel: false }); w.add(id, 'Solid', { mass: 3 }); w.add(id, 'Receiver', { linked: true });
+              w.fx.push({ kind: 'boom', x: p.x, y: p.y, t: 0, dur: 0.6 });
+              api.log(`${label(w, id)} 터널 완성 (${Math.round(r.flown)}px) — 연료 소진, 회수 필요`, 'warn');
+              break;
+            }
+          }
+          if (r.state === 'flying' && Math.random() < 0.8)
+            w.fx.push({ kind: 'smoke', x: p.x - c * 10, y: p.y - s * 10, vx: -c * 20 + (Math.random() - 0.5) * 20, vy: -s * 20 + (Math.random() - 0.5) * 20, t: 0, dur: 0.7 });
+        }
+      });
+
+      world.system('collide', w => NPhys.separation(w, { gap: 3 }));
+      world.system('fx', (w, dt) => {
+        for (const f of w.fx) { f.t += dt; if (f.vx !== undefined) { f.x += f.vx * dt; f.y += f.vy * dt; f.vx *= 0.94; f.vy *= 0.94; } }
         w.fx = w.fx.filter(f => f.t < f.dur);
       });
     },
 
+    onMouseDown() { sfx.ensure(); }, // 브라우저 정책상 첫 클릭/키 입력 뒤부터 소리가 남
+
+    onKey(world, api, e) {
+      sfx.ensure();
+      if (e.key === 'Escape' && placing) { placing = false; api.log('로켓 설치 취소'); }
+      if (e.key.toLowerCase() === 'f')
+        for (const [id, s] of world.query('Selectable', 'Rocket')) if (s.sel) fireRocket(world, api, id);
+    },
+
     onMouseUp(world, api, e, start) {
-      const m = api.mouse;
-      const [id, d, p] = world.query('Drill', 'Pos')[0] || [];
-      if (!id) return;
-      const sel = world.get(id, 'Selectable');
-      if (e.button === 0) {
-        if (Math.abs(m.x - start.x) > 4 || Math.abs(m.y - start.y) > 4) { // 드래그 박스
-          sel.sel = Math.min(start.x, m.x) <= p.x && p.x <= Math.max(start.x, m.x) &&
-                    Math.min(start.y, m.y) <= p.y && p.y <= Math.max(start.y, m.y);
-        } else sel.sel = inHull(m.x, m.y, p.x, p.y, d.ang, 6);
-      } else if (e.button === 2 && sel.sel) {
-        d.target = { x: clamp(m.x, -HALF + 40, HALF - 40), y: clamp(m.y, -HALF + 40, HALF - 40) };
+      const m = api.mouse, P = api.params;
+      if (placing) {
+        if (e.button === 0) tryPlaceRocket(world, api, m);
+        else if (e.button === 2) { placing = false; api.log('로켓 설치 취소'); }
+        return;
       }
+      if (e.button === 0) {
+        const box = { x0: Math.min(start.x, m.x), x1: Math.max(start.x, m.x), y0: Math.min(start.y, m.y), y1: Math.max(start.y, m.y) };
+        const isClick = box.x1 - box.x0 < 4 && box.y1 - box.y0 < 4;
+        let pick = null;
+        if (isClick) { // 클릭: 가장 가까운 하나만
+          let bd = Infinity;
+          for (const [id, , p] of world.query('Selectable', 'Pos')) {
+            const d = dist(p, m); if (d < world.get(id, 'Body').r + 4 && d < bd) { bd = d; pick = id; }
+          }
+        }
+        for (const [id, s, p] of world.query('Selectable', 'Pos'))
+          s.sel = isClick ? id === pick : (p.x >= box.x0 && p.x <= box.x1 && p.y >= box.y0 && p.y <= box.y1);
+        return;
+      }
+      if (e.button !== 2) return;
+      const sel = world.query('Selectable', 'Pos').filter(r => r[1].sel).filter(([id]) => canCommand(world, api, id));
+      for (const [id, , p] of sel) { // 로켓: 조준
+        const r = world.get(id, 'Rocket'); if (r) r.ang = Math.atan2(m.y - p.y, m.x - p.x);
+      }
+      const units = sel.filter(([id]) => !world.has(id, 'Rocket'));
+      if (!units.length) return;
+      const ships = units.filter(([id]) => world.has(id, 'Miner'));
+      const onOre = ships.length && oreNear(m.x, m.y, 14);
+      if (onOre) { // 드릴쉽: 채굴 명령
+        for (const [id] of ships) {
+          const mn = world.get(id, 'Miner');
+          mn.mode = mn.cargo >= P.shipCargo ? 'return' : 'mine'; mn.site = { x: m.x, y: m.y }; world.get(id, 'Drill').target = null;
+        }
+        api.log(`드릴쉽 ${ships.length}기 채굴 명령`);
+      }
+      const movers = onOre ? units.filter(([id]) => !world.has(id, 'Miner')) : units;
+      const spots = NPhys.spreadTargets({ x: m.x, y: m.y }, movers.map(([id]) => world.get(id, 'Body').r));
+      movers.forEach(([id], i) => {
+        const t = { x: clamp(spots[i].x, -HALF + 40, HALF - 40), y: clamp(spots[i].y, -HALF + 40, HALF - 40) };
+        const d = world.get(id, 'Drill'), mv = world.get(id, 'Mover'), mn = world.get(id, 'Miner');
+        if (mn) { mn.mode = 'idle'; mn.site = null; }
+        if (d) d.target = t;
+        if (mv) { mv.target = t; mv.stuck = 0; mv.lastD = undefined; }
+      });
     },
 
     draw(c, world, api) {
+      const P = api.params, m = api.mouse;
       if (dirty) { octx.putImageData(img, 0, 0); dirty = false; }
       c.imageSmoothingEnabled = false;
       c.drawImage(off, -HALF, -HALF, N * CELL, N * CELL);
       c.imageSmoothingEnabled = true;
       c.strokeStyle = '#3a4252'; c.lineWidth = 2; c.strokeRect(-HALF, -HALF, N * CELL, N * CELL);
 
+      // 신호 범위
+      const liveIds = new Set((world.liveEmitters || []).map(l => l.id));
+      for (const [id, , p, u] of world.query('Emitter', 'Pos', 'Unit')) {
+        const r = u.type === 'impaler' ? P.impalerRange : P.beaconRange, live = liveIds.has(id);
+        c.fillStyle = live ? 'rgba(90,200,140,0.06)' : 'rgba(200,90,90,0.04)';
+        c.strokeStyle = live ? 'rgba(90,200,140,0.5)' : 'rgba(200,90,90,0.45)';
+        c.lineWidth = 1; c.setLineDash(live ? [] : [6, 6]);
+        c.beginPath(); c.arc(p.x, p.y, r, 0, Math.PI * 2); c.fill(); c.stroke(); c.setLineDash([]);
+      }
+      // 채굴 지점
+      for (const [id, mn] of world.query('Miner')) {
+        if (!mn.site) continue;
+        c.strokeStyle = 'rgba(90,210,220,0.35)'; c.lineWidth = 1; c.setLineDash([3, 5]);
+        c.beginPath(); c.arc(mn.site.x, mn.site.y, MINE_RADIUS, 0, Math.PI * 2); c.stroke(); c.setLineDash([]);
+      }
+      // 이동 목표선
       for (const [id, d, p] of world.query('Drill', 'Pos')) {
-        if (d.target) {
-          c.strokeStyle = 'rgba(127,209,255,0.35)'; c.lineWidth = 1; c.setLineDash([5, 4]);
-          c.beginPath(); c.moveTo(p.x, p.y); c.lineTo(d.target.x, d.target.y); c.stroke(); c.setLineDash([]);
-          c.strokeStyle = '#7fd1ff'; c.beginPath(); c.arc(d.target.x, d.target.y, 5, 0, Math.PI * 2); c.stroke();
+        if (!d.target) continue;
+        const mn = world.get(id, 'Miner');
+        c.strokeStyle = mn?.mode === 'return' ? 'rgba(255,179,107,0.45)' : mn?.mode === 'mine' ? 'rgba(90,210,220,0.45)' : 'rgba(127,209,255,0.35)';
+        c.lineWidth = 1; c.setLineDash([5, 4]);
+        c.beginPath(); c.moveTo(p.x, p.y); c.lineTo(d.target.x, d.target.y); c.stroke(); c.setLineDash([]);
+        if (!mn || mn.mode === 'idle') { c.strokeStyle = '#7fd1ff'; c.beginPath(); c.arc(d.target.x, d.target.y, 5, 0, Math.PI * 2); c.stroke(); }
+      }
+      for (const [id, mv, p] of world.query('Mover', 'Pos')) {
+        if (!mv.target) continue;
+        c.strokeStyle = mv.mode === 'recover' ? 'rgba(255,179,107,0.6)' : 'rgba(127,209,255,0.35)';
+        c.lineWidth = 1; c.setLineDash(mv.mode === 'recover' ? [4, 3] : []);
+        c.beginPath(); c.moveTo(p.x, p.y); c.lineTo(mv.target.x, mv.target.y); c.stroke(); c.setLineDash([]);
+      }
+      // 로켓 설치 범위 / 고스트
+      const imp = impaler(world), ip = imp && world.get(imp, 'Pos');
+      if (placing && ip) {
+        c.strokeStyle = 'rgba(255,179,107,0.5)'; c.lineWidth = 1; c.setLineDash([6, 6]);
+        c.beginPath(); c.arc(ip.x, ip.y, P.installRange, 0, Math.PI * 2); c.stroke(); c.setLineDash([]);
+        const ok = canPlace(world, P, m);
+        drawRocket(c, m, Math.atan2(m.y - ip.y, m.x - ip.x), { alpha: ok ? 0.6 : 0.25, tint: ok ? null : '#ff6b6b' });
+      }
+      // 견인 줄
+      for (const [id, t, p] of world.query('Towed', 'Pos')) {
+        const bp = world.get(t.by, 'Pos'); if (!bp) continue;
+        c.strokeStyle = '#ffb36b'; c.lineWidth = 1.5; c.beginPath(); c.moveTo(p.x, p.y); c.lineTo(bp.x, bp.y); c.stroke();
+      }
+      // 로켓
+      for (const [id, r, p] of world.query('Rocket', 'Pos')) {
+        const sel = world.get(id, 'Selectable')?.sel;
+        if (r.state === 'ready' && sel && !world.has(id, 'Inject')) { // 조준선 = 사거리
+          c.strokeStyle = 'rgba(255,179,107,0.6)'; c.lineWidth = P.rocketBore * 2; c.globalAlpha = 0.12;
+          c.beginPath(); c.moveTo(p.x, p.y); c.lineTo(p.x + Math.cos(r.ang) * P.rocketRange, p.y + Math.sin(r.ang) * P.rocketRange); c.stroke();
+          c.globalAlpha = 1; c.lineWidth = 1; c.setLineDash([6, 4]); c.stroke(); c.setLineDash([]);
         }
-        drawPencil(c, p, d, world.get(id, 'Selectable').sel, world.time);
-        c.fillStyle = '#cfd6e4'; c.font = '10px sans-serif'; c.textAlign = 'center';
-        c.fillText('임페일러', p.x, p.y + 48); c.textAlign = 'left';
+        drawRocket(c, p, r.ang, { sel, flying: r.state === 'flying', t: world.time, tint: r.state === 'spent' ? '#6b7280' : null });
+        if (r.state !== 'flying') unitMarks(c, world, id, p, 9, P, 20);
+      }
+      // 굴착선
+      for (const [id, d, p] of world.query('Drill', 'Pos')) {
+        drawPencil(c, p, d, world.get(id, 'Selectable').sel, world.time, world.get(id, 'Fuel')?.cur <= 0);
+        if (d.kind === 'ship') unitMarks(c, world, id, p, 14, P, 24);
+        else label2(c, '임페일러', p.x, p.y + 82);
+      }
+      // 비행 유닛
+      for (const [id, b, p, u, mv] of world.query('Body', 'Pos', 'Unit', 'Mover')) {
+        const lost = !world.get(id, 'Receiver').linked, sel = world.get(id, 'Selectable')?.sel, T = FLYERS[u.type];
+        c.fillStyle = lost ? '#555b66' : T.color;
+        c.beginPath();
+        if (u.type === 'beacon') { c.moveTo(p.x, p.y - b.r - 2); c.lineTo(p.x + b.r + 2, p.y); c.lineTo(p.x, p.y + b.r + 2); c.lineTo(p.x - b.r - 2, p.y); c.closePath(); }
+        else c.arc(p.x, p.y, b.r, 0, Math.PI * 2);
+        c.fill();
+        if (sel) { c.strokeStyle = '#fff'; c.lineWidth = 1.5; c.stroke(); }
+        if (mv.mode === 'recover') { c.strokeStyle = '#ffb36b'; c.lineWidth = 1.5; c.beginPath(); c.arc(p.x, p.y, b.r + 4, 0, Math.PI * 2); c.stroke(); }
+        if (lost) { c.fillStyle = '#ff6b6b'; c.font = '10px sans-serif'; c.fillText('×', p.x + b.r, p.y - b.r); }
+        label2(c, b.label, p.x, p.y + b.r + 12);
       }
       for (const f of world.fx) {
         const k = f.t / f.dur;
-        c.fillStyle = `rgba(190,170,140,${1 - k})`; c.fillRect(f.x - 1.5, f.y - 1.5, 3, 3);
+        if (f.kind === 'boom') {
+          c.strokeStyle = `rgba(255,140,80,${1 - k})`; c.lineWidth = 3 * (1 - k) + 1;
+          c.beginPath(); c.arc(f.x, f.y, 6 + 30 * k, 0, Math.PI * 2); c.stroke();
+        } else if (f.kind === 'smoke') {
+          c.fillStyle = `rgba(160,160,170,${0.4 * (1 - k)})`; c.beginPath(); c.arc(f.x, f.y, 3 + 6 * k, 0, Math.PI * 2); c.fill();
+        } else { c.fillStyle = f.ore ? `rgba(120,220,230,${1 - k})` : `rgba(190,170,140,${1 - k})`; c.fillRect(f.x - 1.5, f.y - 1.5, 3, 3); }
       }
     },
 
     drawHUD(c, world, api) {
-      c.fillStyle = '#cfd6e4'; c.font = '13px sans-serif';
-      c.fillText(`굴착 ${world.stats.dug}칸 · 지형 시드 ${seed}`, 12, 20);
+      const rs = world.query('Receiver', 'Unit').filter(r => r[2].type !== 'ship');
+      const lost = rs.filter(r => !r[1].linked).length;
+      let y = 20;
+      c.font = '13px sans-serif';
+      c.fillStyle = '#cfd6e4'; c.fillText(`광물 저장 ${world.stats.ore} · 굴착 ${world.stats.dug}칸 · 지형 시드 ${seed}`, 12, y); y += 20;
+      c.fillStyle = lost ? '#ff8a8a' : '#8fe3b0'; c.fillText(`신호 연결 ${rs.length - lost} / 두절 ${lost}`, 12, y); y += 20;
+      if (placing) { c.fillStyle = '#ffb36b'; c.fillText('로켓 설치: 임페일러 주변 빈 땅을 클릭 (우클릭/Esc 취소)', 12, y); y += 20; }
+      if (api.params.sfxOn && sfx.ctx?.state !== 'running') { c.fillStyle = '#7d8799'; c.fillText('효과음은 화면을 한 번 클릭하면 켜짐', 12, y); }
+      updateSidebar(world, api);
       updateBottomBar(world, api);
     },
   });
 
+  // ---------- 효과음: 땅이 파질 때 '톡' ----------
+  // 파일 없이 Web Audio로 합성. 짧게 떨어지는 음 + 아주 짧은 잡음. 광물은 조금 맑고 높게
+  const sfx = {
+    ctx: null, last: 0, noise: null,
+    ensure() {
+      if (!this.ctx) {
+        try { this.ctx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { return; }
+        const len = Math.floor(this.ctx.sampleRate * 0.03), buf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
+        const ch = buf.getChannelData(0); for (let i = 0; i < len; i++) ch[i] = (Math.random() * 2 - 1) * (1 - i / len);
+        this.noise = buf;
+      }
+      if (this.ctx.state === 'suspended') this.ctx.resume();
+    },
+    tick(ore, pitch = 1) {
+      const P = NSandbox.state.params, ctx = this.ctx;
+      if (!P.sfxOn || !ctx || ctx.state !== 'running' || NSandbox.state.paused) return;
+      const now = ctx.currentTime;
+      if (now - this.last < P.sfxInterval) return;
+      this.last = now;
+      const vol = P.sfxVolume * 0.5, f = (ore ? 1500 : 850) * pitch * (0.9 + Math.random() * 0.2);
+      const g = ctx.createGain(); g.connect(ctx.destination);
+      g.gain.setValueAtTime(vol, now); g.gain.exponentialRampToValueAtTime(0.0001, now + (ore ? 0.09 : 0.05));
+      const o = ctx.createOscillator(); o.type = 'triangle';
+      o.frequency.setValueAtTime(f, now); o.frequency.exponentialRampToValueAtTime(f * 0.45, now + 0.04);
+      o.connect(g); o.start(now); o.stop(now + 0.1);
+      const n = ctx.createBufferSource(), ng = ctx.createGain(), hp = ctx.createBiquadFilter();
+      hp.type = 'highpass'; hp.frequency.value = 2000; ng.gain.value = vol * 0.5;
+      n.buffer = this.noise; n.connect(hp); hp.connect(ng); ng.connect(ctx.destination); n.start(now);
+    },
+  };
+
+  // ---------- 유닛 생성 / 폐기 / 회수 / 주입 ----------
+  function spawnShip(world, pos) {
+    serial.ship = (serial.ship || 0) + 1;
+    const F = NSandbox.state.params.shipFuel;
+    return world.create({ Pos: { ...pos }, Body: { r: KINDS.ship.r, label: 'M' + serial.ship }, Unit: { type: 'ship' },
+      Selectable: { sel: false }, Solid: { mass: 5 }, Receiver: { linked: true }, Fuel: { cur: F, max: F },
+      Drill: { kind: 'ship', ang: 0, target: null, state: 'idle', drilling: false, grinding: false },
+      Miner: { mode: 'idle', site: null, cargo: 0 } });
+  }
+  function spawnFlyer(world, type, pos) {
+    const T = FLYERS[type];
+    serial[type] = (serial[type] || 0) + 1;
+    const comps = { Pos: { ...pos }, Body: { r: T.r, label: T.prefix + serial[type] }, Unit: { type },
+      Mover: { target: null, speedKey: T.speedKey, mode: null, towing: null },
+      Receiver: { linked: true }, Selectable: { sel: false }, Solid: { mass: T.mass } };
+    if (type === 'beacon') comps.Emitter = {};
+    return world.create(comps);
+  }
+  function canPlace(world, P, m) {
+    const imp = impaler(world), ip = imp && world.get(imp, 'Pos');
+    if (!ip || dist(m, ip) > P.installRange) return false;
+    let blocked = false;
+    forCells(m.x - 12, m.y - 12, m.x + 12, m.y + 12, (gx, gy, wx, wy) => {
+      if (solid(grid[gy * N + gx]) && Math.hypot(wx - m.x, wy - m.y) < 12) blocked = true;
+    });
+    if (blocked) return false;
+    for (const [id, b, p] of world.query('Body', 'Pos')) if (dist(p, m) < b.r + 12) return false;
+    return true;
+  }
+  function tryPlaceRocket(world, api, m) {
+    const P = api.params;
+    if (countOf(world, 'rocket') >= P.maxRockets) { placing = false; return; }
+    if (!canPlace(world, P, m)) { api.log('여기에는 설치할 수 없음 (설치 거리 밖·암반·유닛과 겹침)', 'warn'); return; }
+    const ip = world.get(impaler(world), 'Pos');
+    serial.rocket = (serial.rocket || 0) + 1;
+    world.create({ Pos: { x: m.x, y: m.y }, Body: { r: 9, label: 'R' + serial.rocket }, Unit: { type: 'rocket' },
+      Selectable: { sel: false }, Solid: { mass: Infinity }, Receiver: { linked: true }, Fuel: { cur: 1, max: 1 },
+      Rocket: { state: 'ready', ang: Math.atan2(m.y - ip.y, m.x - ip.x), flown: 0 } });
+    api.log(`채굴 로켓 R${serial.rocket} 설치`, 'ok');
+    placing = false;
+  }
+  function fireRocket(world, api, id) {
+    const r = world.get(id, 'Rocket'); if (!r || r.state !== 'ready' || !canCommand(world, api, id)) return;
+    r.state = 'flying'; r.flown = 0;
+    world.remove(id, 'Selectable'); world.remove(id, 'Solid'); world.remove(id, 'Receiver');
+    api.log(`${label(world, id)} 발사`);
+  }
+  function destroyUnit(world, id) {
+    const p = world.get(id, 'Pos');
+    world.fx.push({ kind: 'boom', x: p.x, y: p.y, t: 0, dur: 0.6 });
+    const towed = world.get(id, 'Towed');
+    if (towed) endRecover(world, towed.by);
+    for (const [oid, m] of world.query('Mover')) if (m.mode === 'recover' && m.towing === id) endRecover(world, oid);
+    const mine = world.get(id, 'Mover');
+    if (mine?.towing) world.remove(mine.towing, 'Towed');
+    world.destroy(id);
+  }
+  function endRecover(world, id) {
+    const m = world.get(id, 'Mover'); if (!m) return;
+    if (m.towing) world.remove(m.towing, 'Towed');
+    m.mode = null; m.towing = null; m.target = null;
+  }
+  function startRecover(world, api, targetId) {
+    const tp = world.get(targetId, 'Pos');
+    let best = null, bd = Infinity;
+    for (const [id, u, m, p, rcv] of world.query('Unit', 'Mover', 'Pos', 'Receiver')) {
+      if (u.type !== 'drone' || id === targetId || !rcv.linked || m.mode || world.has(id, 'Towed')) continue;
+      const d = dist(p, tp); if (d < bd) { bd = d; best = id; }
+    }
+    if (!best) return api.log('회수 가능한 수송 드론 없음 (연결된 대기 드론 필요)', 'warn');
+    const m = world.get(best, 'Mover');
+    m.mode = 'recover'; m.towing = targetId; m.target = { ...tp }; m.stuck = 0; m.lastD = undefined;
+    api.log(`${label(world, best)} 회수 모드 — ${label(world, targetId)}에게 출동`);
+  }
+  function startInject(world, id) {
+    const P = NSandbox.state.params, f = world.get(id, 'Fuel');
+    const dur = world.has(id, 'Rocket') ? P.rocketRefuel : Math.max(0.2, (f.max - f.cur) / P.injectRate);
+    world.add(id, 'Inject', { t: 0, dur });
+    const d = world.get(id, 'Drill'); if (d) { d.target = null; d.state = 'idle'; }
+  }
+  function needsFuel(world, id) {
+    const r = world.get(id, 'Rocket'); if (r) return r.state === 'spent';
+    const f = world.get(id, 'Fuel'); return !!f && f.cur <= 0;
+  }
+  // 견인 목적지: 연료 소진이면 임페일러 옆, 아니면 가장 가까운 신호권 안
+  function towDest(world, id, from) {
+    if (needsFuel(world, id)) {
+      const ip = world.get(impaler(world), 'Pos'), d = dist(ip, from) || 1, R = KINDS.impaler.r + 12;
+      return { x: ip.x + (from.x - ip.x) / d * R, y: ip.y + (from.y - ip.y) / d * R };
+    }
+    return nearestLive(world, from);
+  }
+  // 명령 가능 여부 (불가하면 이유를 로그로)
+  function canCommand(world, api, id) {
+    const u = world.get(id, 'Unit').type;
+    if (world.has(id, 'Inject')) { api.log(`${label(world, id)}: 연료 주입 중 — 명령 불가`, 'warn'); return false; }
+    if (world.has(id, 'Towed')) return false;
+    if (world.get(id, 'Mover')?.mode === 'recover') { api.log(`${label(world, id)}: 회수 모드 중 — 명령 불가`, 'warn'); return false; }
+    if (needsFuel(world, id)) { api.log(`${label(world, id)}: 연료 소진 — 회수 필요`, 'warn'); return false; }
+    if (u !== 'impaler' && u !== 'ship' && !world.get(id, 'Receiver')?.linked) { api.log(`${label(world, id)}: 명령 불가 (신호 두절)`, 'warn'); return false; }
+    return true;
+  }
+
   // ---------- 지형 생성 ----------
-  // 밀도/크기 슬라이더: 같은 시드로 즉시 다시 생성
   function regenSame(v, api) {
     const w = NSandbox.world;
     if (NSandbox.state.scene?.id !== 'terrain-drill' || !w?.stats) return;
     generate(w, api.params); w.stats.dug = 0;
   }
-
   function generate(world, P) {
-    const rnd = mulberry32(seed), noise = valueNoise(seed ^ 0x9e37);
+    const rnd = mulberry32(seed), noise = valueNoise(seed ^ 0x9e37), oreNoise = valueNoise(seed ^ 0x51ed);
     grid.fill(EMPTY);
-    const areaK = (N * CELL / 1000) ** 2, count = Math.round(P.rockDensity * areaK);
+    const count = Math.round(P.rockDensity * (N * CELL / 1000) ** 2);
     for (let i = 0; i < count; i++) {
       // 뭉치 = 겹친 원 여러 개 + 가장자리 노이즈
       const cx = (rnd() - 0.5) * N * CELL, cy = (rnd() - 0.5) * N * CELL;
-      const R = P.clumpSize * (0.5 + rnd());
-      const parts = 3 + Math.floor(rnd() * 4);
+      const R = P.clumpSize * (0.5 + rnd()), parts = 3 + Math.floor(rnd() * 4);
       for (let j = 0; j < parts; j++) {
         const a = rnd() * Math.PI * 2, o = rnd() * R * 0.6;
         const px = cx + Math.cos(a) * o, py = cy + Math.sin(a) * o, rr = R * (0.35 + 0.45 * rnd());
         forCells(px - rr * 1.3, py - rr * 1.3, px + rr * 1.3, py + rr * 1.3, (gx, gy, wx, wy) => {
-          const t = Math.hypot(wx - px, wy - py) / rr;
-          if (t < 0.75 + 0.5 * noise(gx / 4, gy / 4)) grid[gy * N + gx] = ROCK;
+          if (Math.hypot(wx - px, wy - py) / rr < 0.75 + 0.5 * noise(gx / 4, gy / 4)) grid[gy * N + gx] = ROCK;
         });
       }
     }
-    // 임페일러 주변은 비워 둠
-    const imp = world.query('Drill', 'Pos')[0];
-    const ip = imp ? imp[2] : { x: 0, y: 0 };
-    forCells(ip.x - 110, ip.y - 110, ip.x + 110, ip.y + 110, (gx, gy, wx, wy) => {
-      if (Math.hypot(wx - ip.x, wy - ip.y) < 110) grid[gy * N + gx] = EMPTY;
-    });
+    // 광맥: 암반 중 노이즈 상위 oreAmount 비율
+    const vals = [];
+    for (let i = 0; i < N * N; i++) if (grid[i] === ROCK) vals.push(oreNoise((i % N) / 5, Math.floor(i / N) / 5));
+    if (P.oreAmount > 0 && vals.length) {
+      const sorted = Float32Array.from(vals).sort();
+      const th = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * (1 - P.oreAmount)))];
+      for (let i = 0; i < N * N; i++) if (grid[i] === ROCK && oreNoise((i % N) / 5, Math.floor(i / N) / 5) >= th) grid[i] = ORE;
+    }
+    // 굴착 유닛 주변은 비워 둠
+    for (const [, , p, b] of world.query('Drill', 'Pos', 'Body')) clearAround(p, b.r + 70);
     for (let i = 0; i < N * N; i++) shade[i] = Math.floor(noise((i % N) / 6, Math.floor(i / N) / 6) * 200 + rnd() * 55);
     for (let gy = 0; gy < N; gy++) for (let gx = 0; gx < N; gx++) paint(gx, gy);
     dirty = true;
-    let rock = 0; for (let i = 0; i < N * N; i++) if (grid[i] === ROCK) rock++;
-    world.stats.rockPct = rock / (N * N);
+    let rock = 0, ore = 0; for (let i = 0; i < N * N; i++) { if (grid[i] === ROCK) rock++; else if (grid[i] === ORE) ore++; }
+    world.stats.rockPct = (rock + ore) / (N * N); world.stats.orePct = ore / (N * N);
   }
-
+  function clearAround(p, R) {
+    forCells(p.x - R, p.y - R, p.x + R, p.y + R, (gx, gy, wx, wy) => { if (Math.hypot(wx - p.x, wy - p.y) < R) grid[gy * N + gx] = EMPTY; });
+  }
   function paint(gx, gy) {
-    const i = gy * N + gx, o = i * 4, v = grid[i];
-    if (v === ROCK) {
+    const i = gy * N + gx, o = i * 4, v = grid[i], d = img.data;
+    if (solid(v)) {
       const rim = gx === 0 || gy === 0 || gx === N - 1 || gy === N - 1 ||
-        grid[i - 1] !== ROCK || grid[i + 1] !== ROCK || grid[i - N] !== ROCK || grid[i + N] !== ROCK;
+        !solid(grid[i - 1]) || !solid(grid[i + 1]) || !solid(grid[i - N]) || !solid(grid[i + N]);
       const b = 62 + shade[i] * 0.16 + (rim ? 34 : 0);
-      img.data[o] = b + 8; img.data[o + 1] = b + 2; img.data[o + 2] = b - 6; img.data[o + 3] = 255;
-    } else if (v === DUG) {
-      img.data[o] = 40; img.data[o + 1] = 32; img.data[o + 2] = 25; img.data[o + 3] = 210;
-    } else img.data[o + 3] = 0;
+      if (v === ORE) { d[o] = b * 0.45; d[o + 1] = b + 55; d[o + 2] = b + 70; }
+      else { d[o] = b + 8; d[o + 1] = b + 2; d[o + 2] = b - 6; }
+      d[o + 3] = 255;
+    } else if (v === DUG) { d[o] = 40; d[o + 1] = 32; d[o + 2] = 25; d[o + 3] = 210; }
+    else d[o + 3] = 0;
   }
 
-  // ---------- 선체 판정 ----------
-  // 로컬 좌표(lx: 드릴 방향, ly: 옆)가 연필 선체 안인지. m = 여유(px)
-  function localIn(lx, ly, m) {
-    if (lx < HULL.tail - m || lx > HULL.tip + m) return false;
-    if (lx <= HULL.bodyEnd) return Math.abs(ly) <= HULL.hw + m;
-    return Math.abs(ly) <= HULL.hw * (HULL.tip - lx) / (HULL.tip - HULL.bodyEnd) + m;
+  // ---------- 굴착 판정 ----------
+  function localIn(H, lx, ly, m) {
+    if (lx < H.tail - m || lx > H.tip + m) return false;
+    if (lx <= H.bodyEnd) return Math.abs(ly) <= H.hw + m;
+    return Math.abs(ly) <= H.hw * (H.tip - lx) / (H.tip - H.bodyEnd) + m;
   }
-  function inHull(wx, wy, px, py, ang, m) {
-    const dx = wx - px, dy = wy - py, c = Math.cos(ang), s = Math.sin(ang);
-    return localIn(dx * c + dy * s, -dx * s + dy * c, m);
-  }
-  function hullCells(px, py, ang, fn) {
-    const R = HULL.tip + 4, c = Math.cos(ang), s = Math.sin(ang);
+  function hullCells(H, px, py, ang, fn) {
+    const R = Math.max(H.tip, -H.tail, H.hw) + 4, c = Math.cos(ang), s = Math.sin(ang);
     forCells(px - R, py - R, px + R, py + R, (gx, gy, wx, wy) => {
       const dx = wx - px, dy = wy - py, lx = dx * c + dy * s, ly = -dx * s + dy * c;
-      if (localIn(lx, ly, 2)) fn(gx, gy, lx);
+      if (localIn(H, lx, ly, 2)) fn(gx, gy, lx);
     });
   }
-  // 해당 자세에서 선체(필터 통과 부분) 아래에 암반이 있는지
-  function rockUnder(px, py, ang, filter) {
+  function solidUnder(H, px, py, ang, filter) {
     let hit = false;
-    hullCells(px, py, ang, (gx, gy, lx) => { if (!hit && grid[gy * N + gx] === ROCK && filter(lx)) hit = true; });
+    hullCells(H, px, py, ang, (gx, gy, lx) => { if (!hit && solid(grid[gy * N + gx]) && filter(lx)) hit = true; });
     return hit;
   }
-  // 선체 아래 암반 제거, 제거한 칸 수 반환
-  function carve(px, py, ang) {
-    let n = 0;
-    hullCells(px, py, ang, (gx, gy) => {
-      const i = gy * N + gx;
-      if (grid[i] !== ROCK) return;
-      grid[i] = DUG; n++;
-      paint(gx, gy);
-      if (gx > 0) paint(gx - 1, gy); if (gx < N - 1) paint(gx + 1, gy);
-      if (gy > 0) paint(gx, gy - 1); if (gy < N - 1) paint(gx, gy + 1);
+  function dig(gx, gy) {
+    grid[gy * N + gx] = DUG; paint(gx, gy);
+    if (gx > 0) paint(gx - 1, gy); if (gx < N - 1) paint(gx + 1, gy);
+    if (gy > 0) paint(gx, gy - 1); if (gy < N - 1) paint(gx, gy + 1);
+    dirty = true;
+  }
+  // 선체 아래 암반 제거 → 광물은 드릴쉽 적재 / 임페일러 저장
+  function carveAndCollect(w, id, p, d) {
+    const H = KINDS[d.kind].hull;
+    let rock = 0, ore = 0;
+    hullCells(H, p.x, p.y, d.ang, (gx, gy) => {
+      const v = grid[gy * N + gx]; if (!solid(v)) return;
+      if (v === ORE) ore++; else rock++;
+      dig(gx, gy);
     });
-    if (n) dirty = true;
+    if (!rock && !ore) return;
+    w.stats.dug += rock + ore;
+    sfx.tick(ore > 0, d.kind === 'impaler' ? 0.7 : 1.15);
+    const mn = w.get(id, 'Miner');
+    if (mn) mn.cargo = Math.min(NSandbox.state.params.shipCargo, mn.cargo + ore);
+    else if (ore) w.stats.ore += ore;
+    if (Math.random() < 0.6) { // 파편
+      const tx = p.x + Math.cos(d.ang) * H.tip, ty = p.y + Math.sin(d.ang) * H.tip;
+      const a = d.ang + Math.PI + (Math.random() - 0.5) * 2.2, v = 30 + Math.random() * 50;
+      w.fx.push({ kind: 'chip', ore: ore > 0, x: tx, y: ty, vx: Math.cos(a) * v, vy: Math.sin(a) * v, t: 0, dur: 0.5 + Math.random() * 0.4 });
+    }
+  }
+  function carveCircle(x, y, r) {
+    let n = 0;
+    forCells(x - r, y - r, x + r, y + r, (gx, gy, wx, wy) => {
+      if (solid(grid[gy * N + gx]) && Math.hypot(wx - x, wy - y) <= r) { dig(gx, gy); n++; }
+    });
     return n;
   }
+  function oreNear(x, y, r) {
+    let hit = false;
+    forCells(x - r, y - r, x + r, y + r, (gx, gy, wx, wy) => { if (grid[gy * N + gx] === ORE && Math.hypot(wx - x, wy - y) <= r) hit = true; });
+    return hit;
+  }
+  // 채굴 지점 반경 안에서 드릴쉽과 가장 가까운 광물 칸
+  function nearestOre(site, from) {
+    let best = null, bd = Infinity;
+    forCells(site.x - MINE_RADIUS, site.y - MINE_RADIUS, site.x + MINE_RADIUS, site.y + MINE_RADIUS, (gx, gy, wx, wy) => {
+      if (grid[gy * N + gx] !== ORE || Math.hypot(wx - site.x, wy - site.y) > MINE_RADIUS) return;
+      const d = Math.hypot(wx - from.x, wy - from.y);
+      if (d < bd) { bd = d; best = { x: wx, y: wy }; }
+    });
+    return best;
+  }
 
-  // ---------- 그리기: 짧은 연필 ----------
-  function drawPencil(c, p, d, sel, t) {
-    const { tail, bodyEnd, tip, hw } = HULL;
+  // ---------- 그리기 ----------
+  function drawPencil(c, p, d, sel, t, empty) {
+    const K = KINDS[d.kind], { tail, bodyEnd, tip, hw } = K.hull;
     c.save(); c.translate(p.x, p.y); c.rotate(d.ang);
-    // 몸통 (육각 연필 면 느낌의 3줄)
-    c.fillStyle = '#c9a35b'; c.fillRect(tail, -hw, bodyEnd - tail, hw * 2);
-    c.fillStyle = '#b08a45'; c.fillRect(tail, -hw / 3, bodyEnd - tail, hw * 2 / 3);
-    c.fillStyle = '#7d8799'; c.fillRect(tail, -hw, 7, hw * 2);              // 꽁무니 쇠테
-    // 드릴(뾰족한 앞부분): 깎인 나무 → 끝 심
-    const lead = tip - 9;
+    c.fillStyle = empty ? '#5b6270' : K.body; c.fillRect(tail, -hw, bodyEnd - tail, hw * 2);
+    c.fillStyle = empty ? '#4f5562' : K.stripe; c.fillRect(tail, -hw / 3, bodyEnd - tail, hw * 2 / 3);
+    c.fillStyle = '#7d8799'; c.fillRect(tail, -hw, Math.max(3, (bodyEnd - tail) * 0.12), hw * 2); // 꽁무니 쇠테
+    const lead = tip - (tip - bodyEnd) * 0.32;
     c.fillStyle = '#e6cf9f';
     c.beginPath(); c.moveTo(bodyEnd, -hw); c.lineTo(tip, 0); c.lineTo(bodyEnd, hw); c.closePath(); c.fill();
     c.fillStyle = '#4a4f5a';
     const lw = hw * (tip - lead) / (tip - bodyEnd);
     c.beginPath(); c.moveTo(lead, -lw); c.lineTo(tip, 0); c.lineTo(lead, lw); c.closePath(); c.fill();
-    // 회전 줄무늬: 굴착·선회 중이면 빠르게
-    const spin = d.drilling || d.grinding ? 40 : d.state === 'go' ? 10 : 0;
-    c.strokeStyle = 'rgba(80,60,30,0.55)'; c.lineWidth = 1.5;
+    const spin = d.drilling || d.grinding ? 40 : d.state === 'go' ? 10 : 0, gap = Math.max(4, hw / 2);
+    c.strokeStyle = 'rgba(80,60,30,0.55)'; c.lineWidth = Math.max(1.5, hw / 10);
     c.save();
     c.beginPath(); c.moveTo(bodyEnd, -hw); c.lineTo(tip, 0); c.lineTo(bodyEnd, hw); c.closePath(); c.clip();
-    const ph = (t * spin) % 8;
-    for (let x = bodyEnd - 8 + ph; x < tip; x += 8) { c.beginPath(); c.moveTo(x, -hw); c.lineTo(x + 6, hw); c.stroke(); }
+    for (let x = bodyEnd - gap + (t * spin) % gap; x < tip; x += gap) { c.beginPath(); c.moveTo(x, -hw); c.lineTo(x + gap * 0.75, hw); c.stroke(); }
     c.restore();
-    // 외곽선
     c.beginPath();
     c.moveTo(tail, -hw); c.lineTo(bodyEnd, -hw); c.lineTo(tip, 0); c.lineTo(bodyEnd, hw); c.lineTo(tail, hw); c.closePath();
     c.strokeStyle = sel ? '#fff' : 'rgba(0,0,0,0.5)'; c.lineWidth = sel ? 1.5 : 1; c.stroke();
-    if (d.drilling || d.grinding) { // 드릴 끝 불꽃
+    if (d.drilling || d.grinding) {
       c.fillStyle = `rgba(255,200,120,${0.5 + 0.5 * Math.sin(t * 40)})`;
-      c.beginPath(); c.arc(tip, 0, 3.5, 0, Math.PI * 2); c.fill();
+      c.beginPath(); c.arc(tip, 0, Math.max(2, hw * 0.22), 0, Math.PI * 2); c.fill();
     }
     c.restore();
   }
+  function drawRocket(c, p, ang, { sel = false, alpha = 1, tint = null, flying = false, t = 0 } = {}) {
+    c.save(); c.globalAlpha = alpha; c.translate(p.x, p.y); c.rotate(ang);
+    if (flying) {
+      c.fillStyle = `rgba(255,170,80,${0.6 + 0.4 * Math.sin(t * 50)})`;
+      c.beginPath(); c.moveTo(-9, -4); c.lineTo(-20 - Math.random() * 6, 0); c.lineTo(-9, 4); c.closePath(); c.fill();
+    } else {
+      c.strokeStyle = 'rgba(160,170,185,0.8)'; c.lineWidth = 1.5; c.beginPath(); c.arc(0, 0, 11, 0, Math.PI * 2); c.stroke();
+    }
+    c.fillStyle = tint || '#d8dde6';
+    c.beginPath(); c.moveTo(-9, -4); c.lineTo(5, -4); c.lineTo(12, 0); c.lineTo(5, 4); c.lineTo(-9, 4); c.closePath(); c.fill();
+    c.fillStyle = tint || '#e07a4f';
+    c.beginPath(); c.moveTo(-9, -4); c.lineTo(-12, -8); c.lineTo(-5, -4); c.closePath(); c.fill();
+    c.beginPath(); c.moveTo(-9, 4); c.lineTo(-12, 8); c.lineTo(-5, 4); c.closePath(); c.fill();
+    if (sel) { c.strokeStyle = '#fff'; c.lineWidth = 1.5; c.beginPath(); c.arc(0, 0, 13, 0, Math.PI * 2); c.stroke(); }
+    c.restore();
+  }
+  // 이름·연료 막대·주입 진행·두절 표시
+  function unitMarks(c, world, id, p, r, P, dy) {
+    const f = world.get(id, 'Fuel'), inj = world.get(id, 'Inject'), rcv = world.get(id, 'Receiver');
+    const mn = world.get(id, 'Miner');
+    label2(c, world.get(id, 'Body').label + (mn ? ` ${mn.cargo}/${P.shipCargo}` : ''), p.x, p.y + dy + 10);
+    if (f) {
+      const k = f.cur / f.max, w = 22;
+      c.fillStyle = 'rgba(0,0,0,0.6)'; c.fillRect(p.x - w / 2, p.y + dy - 6, w, 3);
+      c.fillStyle = k > 0.3 ? '#f1c46b' : '#ff6b6b'; c.fillRect(p.x - w / 2, p.y + dy - 6, w * k, 3);
+    }
+    if (inj) {
+      c.strokeStyle = '#f1c46b'; c.lineWidth = 2;
+      c.beginPath(); c.arc(p.x, p.y, r + 6, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * Math.min(1, inj.t / inj.dur)); c.stroke();
+    }
+    if (rcv && !rcv.linked) { c.fillStyle = world.get(id, 'Unit').type === 'ship' ? '#ffb36b' : '#ff6b6b'; c.font = '10px sans-serif'; c.fillText('×', p.x + r, p.y - r); }
+    if (world.has(id, 'Towed')) { c.strokeStyle = '#ffb36b'; c.lineWidth = 1.5; c.setLineDash([3, 3]); c.beginPath(); c.arc(p.x, p.y, r + 5, 0, Math.PI * 2); c.stroke(); c.setLineDash([]); }
+  }
+  function label2(c, text, x, y) {
+    c.fillStyle = '#cfd6e4'; c.font = '10px sans-serif'; c.textAlign = 'center'; c.fillText(text, x, y); c.textAlign = 'left';
+  }
 
   // ---------- 사이드바 / 하단 바 ----------
+  const SIDE = [['beacon', '신호기', '재생산', 'maxBeacons'], ['drone', '수송 드론', '재생산', 'maxDrones'],
+                ['ship', '채굴 드릴쉽', '재생산', 'maxShips'], ['rocket', '채굴 로켓', '설치', 'maxRockets']];
   function buildSidebar(world, api) {
     const box = api.sideUI;
-    box.innerHTML = `<div class="row"><span class="name">지형</span><span class="cnt" data-terrain></span></div>`;
+    box.innerHTML = `<h1>지형</h1><div class="row"><span class="name">암반 / 광맥</span><span class="cnt" data-terrain></span></div>`;
     const row = document.createElement('div'); row.className = 'row';
     const regen = document.createElement('button'); regen.textContent = '지형 재생성 (새 시드)';
     regen.onclick = () => { seed = (Math.random() * 1e9) | 0; generate(world, api.params); world.stats.dug = 0; api.log(`지형 재생성 — 시드 ${seed}`); };
     row.append(regen); box.append(row);
+    const h = document.createElement('h1'); h.textContent = '유닛 / 재생산'; box.append(h);
+    for (const [type, name, btnText, maxKey] of SIDE) {
+      const r = document.createElement('div'); r.className = 'row';
+      r.innerHTML = `<span class="name">${name}</span><span class="cnt" data-cnt="${type}"></span>`;
+      const b = document.createElement('button'); b.textContent = btnText; b.dataset.btn = type;
+      b.onclick = () => {
+        if (countOf(world, type) >= api.params[maxKey]) return;
+        if (type === 'rocket') { placing = true; return; }
+        const imp = impaler(world), ip = world.get(imp, 'Pos');
+        const a = type === 'ship' ? world.get(imp, 'Drill').ang + Math.PI + (Math.random() - 0.5) : Math.random() * Math.PI * 2;
+        const R = KINDS.impaler.r + 30;
+        const pos = { x: ip.x + Math.cos(a) * R, y: ip.y + Math.sin(a) * R };
+        const id = type === 'ship' ? spawnShip(world, pos) : spawnFlyer(world, type, pos);
+        api.log(`${label(world, id)} 재생산`, 'ok');
+      };
+      r.append(b); box.append(r);
+    }
+  }
+  function updateSidebar(world, api) {
+    const t = api.sideUI.querySelector('[data-terrain]');
+    if (t) t.textContent = `${(world.stats.rockPct * 100).toFixed(1)}% / ${(world.stats.orePct * 100).toFixed(1)}%`;
+    for (const [type, , , maxKey] of SIDE) {
+      const n = countOf(world, type), max = api.params[maxKey];
+      const cnt = api.sideUI.querySelector(`[data-cnt="${type}"]`), btn = api.sideUI.querySelector(`[data-btn="${type}"]`);
+      if (!cnt) return;
+      cnt.textContent = `${n}/${max}`; btn.disabled = n >= max || (type === 'rocket' && placing);
+    }
   }
 
   function updateBottomBar(world, api) {
-    const t = api.sideUI.querySelector('[data-terrain]');
-    if (t) t.textContent = `암반 ${(world.stats.rockPct * 100).toFixed(1)}%`;
-    const bar = api.bottomUI;
-    const [id, d] = world.query('Drill')[0] || [];
-    const sel = id && world.get(id, 'Selectable').sel;
-    if (!sel) { if (barSig) { bar.hidden = true; bar.innerHTML = ''; barSig = ''; } return; }
-    const st = d.grinding ? '<span class="rec">선회 중 (암반 갈아내는 중)</span>'
-      : d.drilling ? '<span class="rec">굴착 중</span>'
-      : d.state === 'turn' ? '선회 중' : d.state === 'go' ? '직진 중' : '대기';
-    const deg = Math.round(((d.ang * 180 / Math.PI) % 360 + 360) % 360);
-    const sig = [st, Math.round(deg / 5)].join('|');
+    const bar = api.bottomUI, P = api.params;
+    const sel = world.query('Selectable', 'Unit').filter(r => r[1].sel);
+    if (sel.length !== 1) { if (barSig) { bar.hidden = true; bar.innerHTML = ''; barSig = ''; } return; }
+    const id = sel[0][0], type = sel[0][2].type;
+    const inj = world.get(id, 'Inject'), towed = world.has(id, 'Towed');
+    const beingRecovered = towed || world.query('Mover').some(r => r[1].mode === 'recover' && r[1].towing === id);
+    const rcv = world.get(id, 'Receiver'), lost = rcv && !rcv.linked, fuel = world.get(id, 'Fuel');
+    const parts = [];
+    let buttons = [];
+
+    if (type === 'impaler' || type === 'ship') {
+      const d = world.get(id, 'Drill'), mn = world.get(id, 'Miner');
+      parts.push(d.grinding ? '<span class="rec">선회 중 (암반 갈아내는 중)</span>'
+        : d.drilling ? '<span class="rec">굴착 중</span>'
+        : d.state === 'turn' ? '선회 중' : d.state === 'go' ? '직진 중' : '대기');
+      if (mn) parts.push(({ mine: '채굴 중', return: '귀환 중', idle: '채굴 대기' })[mn.mode], `적재 ${mn.cargo}/${P.shipCargo}`);
+      parts.push(`드릴 방향 ${Math.round(toDeg(d.ang) / 5) * 5}°`);
+      if (type === 'ship' && lost) parts.push('<span class="rec">신호권 밖 (명령 가능)</span>');
+    } else if (type === 'rocket') {
+      const r = world.get(id, 'Rocket');
+      parts.push(r.state === 'spent' ? '<span class="lost">연료 소진</span>' : `조준 ${Math.round(toDeg(r.ang) / 5) * 5}° · 사거리 ${P.rocketRange}px`);
+      if (r.state === 'ready' && !inj && !lost) {
+        const b = document.createElement('button'); b.textContent = '발사 (F)'; b.className = 'danger';
+        b.onclick = () => { fireRocket(world, api, id); barSig = ''; }; buttons.push(b);
+      }
+    } else {
+      parts.push(`${countOf(world, type)}/${P[FLYERS[type].maxKey]}`);
+      if (world.get(id, 'Mover').mode === 'recover') parts.push('<span class="rec">회수 모드</span>');
+    }
+    if (fuel && !world.has(id, 'Rocket')) parts.push(`연료 ${Math.ceil(fuel.cur)}/${fuel.max}`);
+    if (inj) parts.push(`<span class="rec">연료 주입 중 ${Math.floor(inj.t / inj.dur * 10) * 10}% — 명령 불가</span>`);
+    else if (beingRecovered) parts.push('<span class="rec">회수 중</span>');
+    else if (lost && type !== 'ship') parts.push('<span class="lost">신호 두절</span>');
+    else if (type === 'ship' && fuel.cur <= 0) parts.push('<span class="lost">연료 고갈</span>');
+
+    // 회수/폐기: 신호 두절(드릴쉽 제외) 또는 연료 소진
+    if (!inj && (needsFuel(world, id) || (lost && type !== 'ship'))) {
+      const rec = document.createElement('button'); rec.textContent = '회수'; rec.disabled = beingRecovered;
+      rec.onclick = () => { startRecover(world, api, id); barSig = ''; };
+      const del = document.createElement('button'); del.textContent = '폐기'; del.className = 'danger';
+      del.onclick = () => { api.log(`${label(world, id)} 폐기(자폭)`, 'warn'); destroyUnit(world, id); barSig = ''; };
+      buttons = [rec, del];
+    }
+    const html = `<span class="uname">${label(world, id)}</span><span class="ustat">${parts.join(' · ')}</span>`;
+    const sig = [id, html, buttons.map(b => b.textContent + b.disabled).join()].join('|');
     if (sig === barSig) return;
-    barSig = sig; bar.hidden = false;
-    bar.innerHTML = `<span class="uname">임페일러</span><span class="ustat">${st} · 드릴 방향 ${deg}°</span>`;
+    barSig = sig; bar.hidden = false; bar.innerHTML = html; bar.append(...buttons);
   }
 
   // ---------- 유틸 ----------
+  function impaler(w) { return w.query('Unit').find(r => r[1].type === 'impaler')?.[0]; }
+  function countOf(w, type) { return w.query('Unit').filter(r => r[1].type === type).length; }
+  function label(w, id) { const u = w.get(id, 'Unit'), b = w.get(id, 'Body'); return u.type === 'impaler' ? '임페일러' : `${NAMES[u.type]} ${b.label}`; }
+  function dist(a, b) { return Math.hypot(a.x - b.x, a.y - b.y); }
+  function toDeg(a) { return Math.round(((a * 180 / Math.PI) % 360 + 360) % 360); }
+  // 가장 가까운 신호권의 안쪽 지점(반경 절반 위치)
+  function nearestLive(w, p) {
+    let best = null, bd = Infinity;
+    for (const l of w.liveEmitters || []) {
+      const d0 = dist(l.p, p), d = d0 - l.r;
+      if (d < bd) { bd = d; const k = (l.r * 0.5) / (d0 || 1); best = { x: l.p.x + (p.x - l.p.x) * k, y: l.p.y + (p.y - l.p.y) * k }; }
+    }
+    return best;
+  }
   function forCells(x0, y0, x1, y1, fn) {
     const gx0 = Math.max(0, Math.floor((x0 + HALF) / CELL)), gx1 = Math.min(N - 1, Math.floor((x1 + HALF) / CELL));
     const gy0 = Math.max(0, Math.floor((y0 + HALF) / CELL)), gy1 = Math.min(N - 1, Math.floor((y1 + HALF) / CELL));
@@ -302,8 +897,7 @@
     return () => { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a);
       t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };
   }
-  // 부드러운 값 노이즈 0~1
-  function valueNoise(s) {
+  function valueNoise(s) { // 부드러운 값 노이즈 0~1
     const h = (x, y) => { let n = Math.imul(x, 374761393) + Math.imul(y, 668265263) + s | 0;
       n = Math.imul(n ^ n >>> 13, 1274126177); return ((n ^ n >>> 16) >>> 0) / 4294967296; };
     const sm = t => t * t * (3 - 2 * t);
@@ -313,5 +907,7 @@
       return a + (b - a) * fx + (c - a) * fy + (a - b - c + d) * fx * fy;
     };
   }
-  NSandbox._td = { get grid() { return grid; }, N, CELL, HALF };
+  // 테스트용 노출
+  NSandbox._td = { get grid() { return grid; }, N, CELL, HALF, ORE, fireRocket, tryPlaceRocket, startRecover, canCommand, sfx,
+                   setPlacing: v => { placing = v; } };
 })();
