@@ -41,12 +41,15 @@
   let grid, shade, img, off, octx, dirty = true;
   let seed = (Math.random() * 1e9) | 0;
   let barSig = '', serial = {}, placing = false, carryPick = null; // carryPick: 운반 위치를 고르는 중인 로켓 id
+  // 커서 모드: all = 일반, drone/ship/rocket/beacon = 해당 유닛만 선택. massCarry = 일괄 수송 진행 상태
+  let cursorMode = 'all', massCarry = null, modeSig = '';
 
   NSandbox.register({
     id: 'terrain-drill',
     title: '#2 지형 · 굴착 · 드릴쉽 · 로켓 · 연료 · 신호기',
     desc: `
       <b>클릭/드래그</b> 선택 · <b>우클릭</b> 이동 명령 · 유닛 하나를 클릭하면 하단 바에 정보 표시<br>
+      <b>왼쪽 아이콘</b> → 커서 모드 전환(그 유닛만 선택됨) + 하단 바에 <b>일괄 명령</b> · <b>Esc</b> 일반 모드<br>
       임페일러·드릴쉽은 <b>드릴 방향을 맞춘 뒤 직진</b>하며 암반을 뚫는다 (신호기·수송 드론은 비행)<br>
       <b>드릴쉽 선택 후 광맥(청록색) 우클릭</b> → 채굴. 하단 바 <b>[복귀]</b> → 임페일러로 돌아와 광물 하역·연료 주입<br>
       <b>[로켓 설치]</b> → 임페일러 주변 빈 땅 클릭. 로켓 선택 후 <b>우클릭 조준</b>, <b>[발사]/F</b><br>
@@ -55,42 +58,45 @@
       회수된 드릴쉽·로켓은 임페일러에서 <b>연료 주입</b> (주입 중 명령 불가) · 드릴쉽은 신호 없이도 명령 가능<br>
       <b>Space</b> 일시정지 · <b>0/1/2/3</b> 배속 · <b>WASD/휠 드래그</b> 카메라 · <b>R</b> 리셋(같은 지형)`,
     params: {
-      sfxOn:        { label: '굴착 효과음', value: true },
-      sfxVolume:    { label: '효과음 볼륨',                      value: 0.3, min: 0, max: 1, step: 0.05 },
-      sfxInterval:  { label: '효과음 최소 간격 (초)',            value: 0.06, min: 0.02, max: 0.3, step: 0.01 },
-      rockDensity:  { label: '돌 뭉치 밀도 (1000px² 당 개수)', value: 7, min: 0, max: 30, step: 0.5, onChange: regenSame },
-      clumpSize:    { label: '돌 뭉치 크기 (반경 px)',          value: 70, min: 20, max: 250, step: 5, onChange: regenSame },
-      oreAmount:    { label: '광맥 비율 (암반 중)',             value: 0.2, min: 0, max: 1, step: 0.05, onChange: regenSame },
-      impalerRange: { label: '임페일러 신호 반경',               value: 300, min: 50, max: 800, step: 10 },
-      beaconRange:  { label: '신호기 반경',                      value: 160, min: 40, max: 500, step: 10 },
-      impalerSpeed: { label: '임페일러 속도',                    value: 30, min: 5, max: 150, step: 5 },
-      drillMul:     { label: '임페일러 굴착 중 속도 배율',       value: 0.35, min: 0.05, max: 1, step: 0.05 },
-      turnRate:     { label: '임페일러 선회 속도 (도/초)',       value: 30, min: 5, max: 180, step: 5 },
-      turnGrindMul: { label: '암반에 걸린 선회 속도 배율',       value: 0.25, min: 0.05, max: 1, step: 0.05 },
-      shipSpeed:    { label: '드릴쉽 속도',                      value: 70, min: 10, max: 250, step: 5 },
-      shipDrillMul: { label: '드릴쉽 굴착 중 속도 배율',         value: 0.3, min: 0.05, max: 1, step: 0.05 },
-      shipTurnRate: { label: '드릴쉽 선회 속도 (도/초)',         value: 120, min: 10, max: 360, step: 10 },
-      shipFuel:     { label: '드릴쉽 연료 탱크',                 value: 100, min: 10, max: 500, step: 10 },
-      shipBurn:     { label: '드릴쉽 연료 소모 (초당, 이동 중)', value: 0.6, min: 0, max: 10, step: 0.1 },
-      shipBurnDrill:{ label: '드릴쉽 굴착 중 연료 소모 배율',    value: 2.5, min: 1, max: 10, step: 0.5 },
-      injectRate:   { label: '드릴쉽 연료 주입 속도 (초당)',     value: 25, min: 1, max: 200 },
-      rocketRange:  { label: '로켓 사거리',                      value: 700, min: 100, max: 2000, step: 50 },
-      rocketSpeed:  { label: '로켓 속도',                        value: 350, min: 50, max: 1000, step: 25 },
-      rocketBore:   { label: '로켓 터널 반폭',                   value: 14, min: 4, max: 40 },
-      rocketRefuel: { label: '로켓 연료 주입 시간 (초)',         value: 6, min: 0.5, max: 30, step: 0.5 },
-      installRange: { label: '로켓 설치 가능 거리 (임페일러로부터)', value: 260, min: 80, max: 600, step: 10 },
-      droneSpeed:   { label: '수송 드론 속도',                   value: 90, min: 20, max: 300, step: 5 },
-      beaconSpeed:  { label: '신호기 이동 속도',                 value: 50, min: 10, max: 200, step: 5 },
-      towSpeedMul:  { label: '견인 중 속도 배율',                value: 0.6, min: 0.1, max: 1, step: 0.05 },
-      maxShips:     { label: '드릴쉽 허용 개수',                 value: 2, min: 1, max: 8 },
-      maxRockets:   { label: '로켓 허용 개수',                   value: 3, min: 1, max: 10 },
-      maxBeacons:   { label: '신호기 허용 개수',                 value: 3, min: 1, max: 12 },
-      maxDrones:    { label: '수송 드론 허용 개수',              value: 5, min: 1, max: 12 },
+      // ── 유닛 ──
+      impalerRange: { page: '유닛', section: '임페일러', label: '신호 반경',            value: 300, min: 50, max: 800, step: 10 },
+      impalerSpeed: { page: '유닛', section: '임페일러', label: '속도',                 value: 90, min: 5, max: 200, step: 5 },
+      drillMul:     { page: '유닛', section: '임페일러', label: '굴착 중 속도 배율',    value: 0.2, min: 0.05, max: 1, step: 0.05 },
+      turnRate:     { page: '유닛', section: '임페일러', label: '선회 속도 (도/초)',    value: 100, min: 5, max: 360, step: 5 },
+      turnGrindMul: { page: '유닛', section: '임페일러', label: '암반에 걸린 선회 속도 배율 (드릴쉽 공통)', value: 0.2, min: 0.05, max: 1, step: 0.05 },
+      shipSpeed:    { page: '유닛', section: '채굴 드릴쉽', label: '속도',              value: 120, min: 10, max: 300, step: 5 },
+      shipDrillMul: { page: '유닛', section: '채굴 드릴쉽', label: '굴착 중 속도 배율', value: 0.5, min: 0.05, max: 1, step: 0.05 },
+      shipTurnRate: { page: '유닛', section: '채굴 드릴쉽', label: '선회 속도 (도/초)', value: 200, min: 10, max: 360, step: 10 },
+      shipFuel:     { page: '유닛', section: '채굴 드릴쉽', label: '연료 탱크',         value: 180, min: 10, max: 500, step: 10 },
+      shipBurn:     { page: '유닛', section: '채굴 드릴쉽', label: '연료 소모 (초당, 이동 중)', value: 0.6, min: 0, max: 10, step: 0.1 },
+      shipBurnDrill:{ page: '유닛', section: '채굴 드릴쉽', label: '굴착 중 연료 소모 배율', value: 2.5, min: 1, max: 10, step: 0.5 },
+      injectRate:   { page: '유닛', section: '채굴 드릴쉽', label: '연료 주입 속도 (초당)', value: 30, min: 1, max: 200 },
+      maxShips:     { page: '유닛', section: '채굴 드릴쉽', label: '허용 개수',         value: 5, min: 1, max: 12 },
+      rocketRange:  { page: '유닛', section: '채굴 로켓', label: '사거리',              value: 800, min: 100, max: 2000, step: 50 },
+      rocketSpeed:  { page: '유닛', section: '채굴 로켓', label: '속도',                value: 450, min: 50, max: 1000, step: 25 },
+      rocketBore:   { page: '유닛', section: '채굴 로켓', label: '터널 반폭',           value: 20, min: 4, max: 40 },
+      rocketRefuel: { page: '유닛', section: '채굴 로켓', label: '연료 주입 시간 (초)', value: 8, min: 0.5, max: 30, step: 0.5 },
+      installRange: { page: '유닛', section: '채굴 로켓', label: '설치 가능 거리 (임페일러로부터)', value: 260, min: 80, max: 600, step: 10 },
+      maxRockets:   { page: '유닛', section: '채굴 로켓', label: '허용 개수',           value: 10, min: 1, max: 20 },
+      droneSpeed:   { page: '유닛', section: '수송 드론', label: '속도',                value: 200, min: 20, max: 400, step: 5 },
+      towSpeedMul:  { page: '유닛', section: '수송 드론', label: '견인·운반 중 속도 배율', value: 0.7, min: 0.1, max: 1, step: 0.05 },
+      maxDrones:    { page: '유닛', section: '수송 드론', label: '허용 개수',           value: 10, min: 1, max: 20 },
+      beaconRange:  { page: '유닛', section: '신호기', label: '신호 반경',             value: 390, min: 40, max: 800, step: 10 },
+      beaconSpeed:  { page: '유닛', section: '신호기', label: '이동 속도',             value: 120, min: 10, max: 300, step: 5 },
+      maxBeacons:   { page: '유닛', section: '신호기', label: '허용 개수',             value: 5, min: 1, max: 12 },
+      // ── 지형 ──
+      rockDensity:  { page: '지형', section: '돌 뭉치', label: '밀도 (1000px² 당 개수)', value: 2.5, min: 0, max: 30, step: 0.5, onChange: regenSame },
+      clumpSize:    { page: '지형', section: '돌 뭉치', label: '크기 (반경 px)',        value: 250, min: 20, max: 400, step: 5, onChange: regenSame },
+      oreAmount:    { page: '지형', section: '광맥', label: '광맥 비율 (암반 중)',       value: 0.2, min: 0, max: 1, step: 0.05, onChange: regenSame },
+      // ── 기타 ──
+      sfxOn:        { page: '기타', section: '효과음', label: '굴착 효과음', value: true },
+      sfxVolume:    { page: '기타', section: '효과음', label: '볼륨',                    value: 0.4, min: 0, max: 1, step: 0.05 },
+      sfxInterval:  { page: '기타', section: '효과음', label: '최소 간격 (초)',          value: 0.03, min: 0.01, max: 0.3, step: 0.01 },
     },
 
     setup(world, api) {
       const P = api.params;
-      barSig = ''; serial = {}; placing = false; carryPick = null;
+      barSig = ''; serial = {}; placing = false; carryPick = null; cursorMode = 'all'; massCarry = null; modeSig = '';
       world.fx = [];
       world.stats = { dug: 0, ore: 0, rockPct: 0, orePct: 0 };
       grid = new Uint8Array(N * N); shade = new Uint8Array(N * N);
@@ -107,6 +113,7 @@
       spawnFlyer(world, 'beacon', { x: 240, y: -40 });
       spawnFlyer(world, 'beacon', { x: 390, y: -40 });
       buildSidebar(world, api);
+      buildLeftBar(world, api);
 
       // --- 신호 전파 (#1과 동일): 임페일러에서 BFS, 연결된 신호기만 중계 ---
       world.system('signal', w => {
@@ -157,7 +164,9 @@
             if (dist(bp, to) < 6 || (!tm.target && dist(bp, to) < 30)) {
               p.x = to.x; p.y = to.y;
               w.remove(id, 'Towed'); endRecover(w, t.by);
-              api.log(`${label(w, id)} 설치 완료 (운반)`, 'ok'); continue;
+              // 내려놓은 곳이 신호권 밖이면 드론은 스스로 가장 가까운 신호권으로 돌아옴
+              if (!w.get(t.by, 'Receiver')?.linked) tm.target = nearestLive(w, bp);
+              api.log(`${label(w, id)} ${w.has(id, 'Rocket') ? '설치' : '내려놓기'} 완료 (운반)`, 'ok'); continue;
             }
             if (!tm.target) tm.target = { ...to };
           } else if (needsFuel(w, id) || w.get(id, 'Miner')) {
@@ -315,6 +324,10 @@
       sfx.ensure();
       if (e.key === 'Escape' && placing) { placing = false; api.log('로켓 설치 취소'); }
       if (e.key === 'Escape' && carryPick) { carryPick = null; api.log('로켓 운반 취소'); }
+      if (e.key === 'Escape') {
+        if (massCarry) { massCarry = null; api.log('일괄 수송 취소'); }
+        else if (!placing && !carryPick) setMode(world, 'all');
+      }
       if (e.key.toLowerCase() === 'f')
         for (const [id, s] of world.query('Selectable', 'Rocket')) if (s.sel) fireRocket(world, api, id);
     },
@@ -324,6 +337,19 @@
       if (placing) {
         if (e.button === 0) tryPlaceRocket(world, api, m);
         else if (e.button === 2) { placing = false; api.log('로켓 설치 취소'); }
+        return;
+      }
+      if (massCarry) { // 일괄 수송: 드래그로 범위 → 클릭으로 목적지
+        if (e.button === 2) { massCarry = null; api.log('일괄 수송 취소'); return; }
+        if (e.button !== 0) return;
+        if (massCarry.phase === 'box') {
+          const box = { x0: Math.min(start.x, m.x), x1: Math.max(start.x, m.x), y0: Math.min(start.y, m.y), y1: Math.max(start.y, m.y) };
+          if (box.x1 - box.x0 < 6 || box.y1 - box.y0 < 6) { api.log('일괄 수송: 드래그로 범위를 지정하세요', 'warn'); return; }
+          const ids = carriable(world).filter(id => { const p = world.get(id, 'Pos'); return p.x >= box.x0 && p.x <= box.x1 && p.y >= box.y0 && p.y <= box.y1; });
+          if (!ids.length) { api.log('범위 안에 옮길 수 있는 개체 없음', 'warn'); return; }
+          massCarry = { phase: 'dest', ids };
+          api.log(`일괄 수송: ${ids.length}기 지정 — 옮길 지점을 클릭`);
+        } else massCarryGo(world, api, { x: m.x, y: m.y });
         return;
       }
       if (carryPick) {
@@ -341,11 +367,12 @@
         if (isClick) { // 클릭: 가장 가까운 하나만
           let bd = Infinity;
           for (const [id, , p] of world.query('Selectable', 'Pos')) {
+            if (!modeAllows(world, id)) continue;
             const d = dist(p, m); if (d < world.get(id, 'Body').r + 4 && d < bd) { bd = d; pick = id; }
           }
         }
         for (const [id, s, p] of world.query('Selectable', 'Pos'))
-          s.sel = isClick ? id === pick : (p.x >= box.x0 && p.x <= box.x1 && p.y >= box.y0 && p.y <= box.y1);
+          s.sel = modeAllows(world, id) && (isClick ? id === pick : (p.x >= box.x0 && p.x <= box.x1 && p.y >= box.y0 && p.y <= box.y1));
         return;
       }
       if (e.button !== 2) return;
@@ -430,6 +457,19 @@
         c.beginPath(); c.moveTo(rp.x, rp.y); c.lineTo(m.x, m.y); c.stroke(); c.setLineDash([]);
         drawRocket(c, m, world.get(carryPick, 'Rocket').ang, { alpha: ok ? 0.6 : 0.25, tint: ok ? null : '#ff6b6b' });
       }
+      // 일괄 수송 대상 표시
+      if (massCarry) {
+        const ids = massCarry.phase === 'dest' ? massCarry.ids : carriable(world);
+        c.strokeStyle = massCarry.phase === 'dest' ? '#f1c46b' : 'rgba(241,196,107,0.35)'; c.lineWidth = 1.5; c.setLineDash([3, 3]);
+        for (const id of ids) {
+          const p = world.get(id, 'Pos'); if (!p) continue;
+          c.beginPath(); c.arc(p.x, p.y, world.get(id, 'Body').r + 6, 0, Math.PI * 2); c.stroke();
+        }
+        c.setLineDash([]);
+        if (massCarry.phase === 'dest') {
+          c.strokeStyle = 'rgba(241,196,107,0.8)'; c.beginPath(); c.arc(m.x, m.y, 10 + 4 * Math.sqrt(massCarry.ids.length), 0, Math.PI * 2); c.stroke();
+        }
+      }
       // 견인 줄
       for (const [id, t, p] of world.query('Towed', 'Pos')) {
         const bp = world.get(t.by, 'Pos'); if (!bp) continue;
@@ -485,8 +525,10 @@
       c.fillStyle = lost ? '#ff8a8a' : '#8fe3b0'; c.fillText(`신호 연결 ${rs.length - lost} / 두절 ${lost}`, 12, y); y += 20;
       if (placing) { c.fillStyle = '#ffb36b'; c.fillText('로켓 설치: 임페일러 주변 빈 땅을 클릭 (우클릭/Esc 취소)', 12, y); y += 20; }
       if (carryPick) { c.fillStyle = '#f1c46b'; c.fillText('로켓 운반: 수송 드론이 내려놓을 빈 땅을 클릭 (우클릭/Esc 취소)', 12, y); y += 20; }
+      if (massCarry) { c.fillStyle = '#f1c46b'; c.fillText(massCarry.phase === 'box' ? '일괄 수송: 옮길 범위를 드래그 (우클릭/Esc 취소)' : `일괄 수송: ${massCarry.ids.length}기 — 옮길 지점을 클릭 (우클릭/Esc 취소)`, 12, y); y += 20; }
       if (api.params.sfxOn && sfx.ctx?.state !== 'running') { c.fillStyle = '#7d8799'; c.fillText('효과음은 화면을 한 번 클릭하면 켜짐', 12, y); }
       updateSidebar(world, api);
+      updateLeftBar(world);
       updateBottomBar(world, api);
     },
   });
@@ -594,20 +636,20 @@
     return got;
   }
   // 수송 드론(대기·연결)이 로켓을 들고 가서 목적지에 설치. 드론 1기 = 유닛 1기
-  function idleDrone(world, near) {
+  function idleDrone(world, near, exclude) {
     let best = null, bd = Infinity;
     for (const [id, u, m, p, rcv] of world.query('Unit', 'Mover', 'Pos', 'Receiver')) {
-      if (u.type !== 'drone' || !rcv.linked || m.mode || world.has(id, 'Towed')) continue;
+      if (u.type !== 'drone' || id === exclude || !rcv.linked || m.mode || world.has(id, 'Towed')) continue;
       const d = dist(p, near); if (d < bd) { bd = d; best = id; }
     }
     return best;
   }
-  function startCarry(world, api, rocketId, to) {
-    const best = idleDrone(world, world.get(rocketId, 'Pos'));
-    if (!best) { api.log('운반 가능한 수송 드론 없음 (연결된 대기 드론 필요)', 'warn'); return false; }
+  function startCarry(world, api, unitId, to, quiet) {
+    const best = idleDrone(world, world.get(unitId, 'Pos'), unitId);
+    if (!best) { if (!quiet) api.log('운반 가능한 수송 드론 없음 (연결된 대기 드론 필요)', 'warn'); return false; }
     const m = world.get(best, 'Mover');
-    m.mode = 'carry'; m.towing = rocketId; m.carryTo = to; m.target = { ...world.get(rocketId, 'Pos') }; m.stuck = 0; m.lastD = undefined;
-    api.log(`${label(world, best)} 운반 모드 — ${label(world, rocketId)}를 들러 출동`);
+    m.mode = 'carry'; m.towing = unitId; m.carryTo = to; m.target = { ...world.get(unitId, 'Pos') }; m.stuck = 0; m.lastD = undefined;
+    if (!quiet) api.log(`${label(world, best)} 운반 모드 — ${label(world, unitId)}를 들러 출동`);
     return true;
   }
   function canDrop(world, m, rocketId) {
@@ -620,13 +662,170 @@
     for (const [id, b, p] of world.query('Body', 'Pos')) if (id !== rocketId && !world.get(id, 'Mover') && dist(p, m) < b.r + 12) return false;
     return true;
   }
-  function startRecover(world, api, targetId) {
+  function startRecover(world, api, targetId, quiet) {
     const tp = world.get(targetId, 'Pos');
-    const best = idleDrone(world, tp);
-    if (!best || best === targetId) return api.log('회수 가능한 수송 드론 없음 (연결된 대기 드론 필요)', 'warn');
+    const best = idleDrone(world, tp, targetId);
+    if (!best) { if (!quiet) api.log('회수 가능한 수송 드론 없음 (연결된 대기 드론 필요)', 'warn'); return false; }
     const m = world.get(best, 'Mover');
     m.mode = 'recover'; m.towing = targetId; m.target = { ...tp }; m.stuck = 0; m.lastD = undefined;
-    api.log(`${label(world, best)} 회수 모드 — ${label(world, targetId)}에게 출동`);
+    if (!quiet) api.log(`${label(world, best)} 회수 모드 — ${label(world, targetId)}에게 출동`);
+    return true;
+  }
+  function busyWith(world, id) { // 이미 드론이 붙었거나 들려 있는지
+    return world.has(id, 'Towed') || world.query('Mover').some(r => r[1].towing === id);
+  }
+
+  // ---------- 커서 모드 / 일괄 명령 ----------
+  const MODES = [
+    ['all', '일반', '일반 모드 — 모든 유닛 선택'],
+    ['drone', '수송 드론', '수송 드론만 선택'],
+    ['ship', '드릴쉽', '채굴 드릴쉽만 선택'],
+    ['rocket', '로켓', '채굴 로켓만 선택'],
+    ['beacon', '신호기', '신호기만 선택'],
+  ];
+  const ICONS = {
+    all: '<svg viewBox="0 0 30 30"><path d="M8 4 L8 24 L13 19 L17 27 L20 25.5 L16 18 L23 18 Z" fill="#cfd6e4" stroke="#0b0d12" stroke-width="1"/></svg>',
+    drone: '<svg viewBox="0 0 30 30"><line x1="6" y1="8" x2="24" y2="22" stroke="#4a8fbf" stroke-width="2"/><line x1="24" y1="8" x2="6" y2="22" stroke="#4a8fbf" stroke-width="2"/>'
+         + '<circle cx="6" cy="8" r="3" fill="none" stroke="#6fc3ff"/><circle cx="24" cy="8" r="3" fill="none" stroke="#6fc3ff"/><circle cx="6" cy="22" r="3" fill="none" stroke="#6fc3ff"/><circle cx="24" cy="22" r="3" fill="none" stroke="#6fc3ff"/>'
+         + '<circle cx="15" cy="15" r="6" fill="#6fc3ff"/></svg>',
+    ship: '<svg viewBox="0 0 30 30"><rect x="3" y="10" width="15" height="10" fill="#7fa8c9"/><rect x="3" y="13.3" width="15" height="3.4" fill="#6a92b3"/><rect x="3" y="10" width="2.5" height="10" fill="#7d8799"/>'
+         + '<path d="M18 10 L28 15 L18 20 Z" fill="#e6cf9f"/><path d="M24.8 13.4 L28 15 L24.8 16.6 Z" fill="#4a4f5a"/></svg>',
+    rocket: '<svg viewBox="0 0 30 30"><g transform="rotate(-35 15 15)"><path d="M5 12 L19 12 L26 15 L19 18 L5 18 Z" fill="#d8dde6"/><path d="M5 12 L2 7 L9 12 Z M5 18 L2 23 L9 18 Z" fill="#e07a4f"/>'
+         + '<path d="M5 13.5 L0 15 L5 16.5 Z" fill="#ffb36b"/></g></svg>',
+    beacon: '<svg viewBox="0 0 30 30"><path d="M15 8 L22 15 L15 22 L8 15 Z" fill="#9be37b"/><path d="M5 9 A12 12 0 0 0 5 21 M25 9 A12 12 0 0 1 25 21" fill="none" stroke="#9be37b" stroke-width="1.5"/></svg>',
+  };
+  function buildLeftBar(world, api) {
+    const box = api.leftUI; box.innerHTML = '';
+    for (const [mode, name, tip] of MODES) {
+      const b = document.createElement('button'); b.className = 'tool'; b.dataset.mode = mode; b.title = tip;
+      b.innerHTML = `${ICONS[mode]}<span>${name}</span><span class="n" data-n="${mode}"></span>`;
+      b.onclick = () => setMode(world, mode);
+      box.append(b);
+    }
+  }
+  function setMode(world, mode) {
+    cursorMode = mode; massCarry = null; barSig = ''; modeSig = '';
+    for (const [id, s] of world.query('Selectable')) if (!modeAllows(world, id)) s.sel = false; // 다른 유닛 선택 해제
+  }
+  function modeAllows(world, id) { return cursorMode === 'all' || world.get(id, 'Unit').type === cursorMode; }
+  function updateLeftBar(world) {
+    for (const b of document.querySelectorAll('#left-bar .tool')) {
+      const mode = b.dataset.mode; b.classList.toggle('active', mode === cursorMode);
+      const n = b.querySelector('.n');
+      if (mode !== 'all') { const t = String(countOf(world, mode)); if (n.textContent !== t) n.textContent = t; }
+    }
+  }
+  // 일괄 명령 하단 바
+  function modeBar(world, api) {
+    const bar = api.bottomUI, ids = world.query('Unit').filter(r => r[1].type === cursorMode).map(r => r[0]);
+    const lostOf = id => !world.get(id, 'Receiver')?.linked;
+    let info = '', buttons = [];
+    const btn = (text, title, fn, disabled = false) => {
+      const b = document.createElement('button'); b.textContent = text; b.title = title; b.disabled = disabled;
+      b.onclick = () => { fn(); barSig = ''; }; buttons.push(b);
+    };
+    if (cursorMode === 'ship') {
+      const empty = ids.filter(id => world.get(id, 'Fuel').cur <= 0).length, inj = ids.filter(id => world.has(id, 'Inject')).length;
+      const mining = ids.filter(id => world.get(id, 'Miner').mode === 'mine').length;
+      const ore = ids.reduce((a, id) => a + world.get(id, 'Miner').cargo, 0);
+      info = `${ids.length}기 · 채굴 ${mining} · 연료 고갈 ${empty} · 주입 중 ${inj} · 싣고 있는 광물 ${ore}`;
+      btn('일괄 회수', '연료가 남은 드릴쉽은 [복귀], 연료가 바닥난 드릴쉽은 수송 드론이 회수', () => batchShips(world, api));
+    } else if (cursorMode === 'rocket') {
+      const ready = ids.filter(id => world.get(id, 'Rocket').state === 'ready').length, spent = ids.filter(id => world.get(id, 'Rocket').state === 'spent').length;
+      const ore = ids.reduce((a, id) => a + world.get(id, 'Rocket').ore, 0);
+      info = `${ids.length}기 · 발사 대기 ${ready} · 연료 소진 ${spent} · 캔 광물 ${ore}`;
+      btn('일괄 회수', '연료가 소진된 로켓과 신호가 끊긴 로켓을 수송 드론이 회수', () => batchRockets(world, api));
+    } else if (cursorMode === 'drone') {
+      const busy = ids.filter(id => world.get(id, 'Mover').mode).length, lost = ids.filter(lostOf).length;
+      info = `${ids.length}기 · 대기 ${ids.length - busy - lost} · 임무 중 ${busy} · 두절 ${lost}`;
+      btn('일괄 회수', '대기 중인 드론은 임페일러 곁으로 복귀, 신호가 끊긴 드론은 다른 드론이 회수', () => batchDrones(world, api));
+      btn(massCarry ? '일괄 수송 지정 중…' : '일괄 수송', '드래그로 범위를 지정한 뒤 옮길 지점을 클릭 — 범위 안 개체를 드론 1기당 1기씩 들어 옮김',
+          () => { massCarry = { phase: 'box' }; placing = false; carryPick = null; api.log('일괄 수송: 옮길 범위를 드래그'); }, !!massCarry);
+    } else if (cursorMode === 'beacon') {
+      const lost = ids.filter(lostOf).length;
+      info = `${ids.length}기 · 연결 ${ids.length - lost} · 벗어남 ${lost}`;
+      btn('벗어난 신호기 일괄 회수', '신호가 끊긴(비활성) 신호기를 전부 수송 드론이 회수', () => batchBeacons(world, api), lost === 0);
+    }
+    const title = MODES.find(m => m[0] === cursorMode)[1];
+    const sig = ['mode', cursorMode, info, buttons.map(b => b.textContent + b.disabled).join()].join('|');
+    if (sig === barSig) return;
+    barSig = sig; bar.hidden = false;
+    bar.innerHTML = `<span class="uname">${title} 선택 모드</span><span class="ustat">${info}</span>`;
+    bar.append(...buttons);
+  }
+  // 드론 배정 결과 로그
+  function reportBatch(api, what, ok, short) {
+    api.log(`${what}: ${ok}기 명령${short ? ` · 대기 드론 부족으로 ${short}기 남음` : ''}`, short ? 'warn' : 'ok');
+  }
+  function batchShips(world, api) {
+    const ip = world.get(impaler(world), 'Pos');
+    let ok = 0, short = 0;
+    for (const [id, mn, d, p, f] of world.query('Miner', 'Drill', 'Pos', 'Fuel')) {
+      if (world.has(id, 'Inject') || busyWith(world, id)) continue;
+      if (f.cur > 0) {
+        const docked = dist(p, ip) < KINDS.impaler.r + KINDS.ship.r + 14;
+        if (docked && !mn.cargo && f.cur >= f.max - 0.5) continue;
+        mn.mode = 'return'; mn.site = null; d.target = null; ok++;
+      } else if (startRecover(world, api, id, true)) ok++; else short++;
+    }
+    reportBatch(api, '드릴쉽 일괄 회수', ok, short);
+  }
+  function batchRockets(world, api) {
+    let ok = 0, short = 0;
+    for (const [id, r] of world.query('Rocket')) {
+      if (r.state === 'flying' || world.has(id, 'Inject') || busyWith(world, id)) continue;
+      if (r.state !== 'spent' && world.get(id, 'Receiver')?.linked) continue;
+      if (startRecover(world, api, id, true)) ok++; else short++;
+    }
+    reportBatch(api, '로켓 일괄 회수', ok, short);
+  }
+  function batchDrones(world, api) {
+    const ip = world.get(impaler(world), 'Pos');
+    const idle = world.query('Unit', 'Mover', 'Receiver').filter(([id, u, m, r]) => u.type === 'drone' && !m.mode && r.linked && !world.has(id, 'Towed'));
+    // 대기 드론은 임페일러 곁으로
+    const spots = NPhys.spreadTargets({ x: ip.x, y: ip.y + KINDS.impaler.r + 40 }, idle.map(() => FLYERS.drone.r));
+    idle.forEach(([id, , m], i) => { m.target = spots[i]; m.stuck = 0; m.lastD = undefined; });
+    // 두절 드론은 남은 대기 드론이 회수 (회수하러 가는 드론은 복귀 대신 회수)
+    let ok = 0, short = 0;
+    for (const [id, u, rcv] of world.query('Unit', 'Receiver')) {
+      if (u.type !== 'drone' || rcv.linked || busyWith(world, id)) continue;
+      if (startRecover(world, api, id, true)) ok++; else short++;
+    }
+    api.log(`수송 드론 일괄 회수: 대기 ${idle.length - ok}기 복귀${ok ? ` · 두절 ${ok}기 회수 출동` : ''}${short ? ` · 드론 부족으로 ${short}기 남음` : ''}`, short ? 'warn' : 'ok');
+  }
+  function batchBeacons(world, api) {
+    let ok = 0, short = 0;
+    for (const [id, u, rcv] of world.query('Unit', 'Receiver')) {
+      if (u.type !== 'beacon' || rcv.linked || busyWith(world, id)) continue;
+      if (startRecover(world, api, id, true)) ok++; else short++;
+    }
+    reportBatch(api, '벗어난 신호기 일괄 회수', ok, short);
+  }
+  // 일괄 수송 대상: 드릴쉽·로켓(비행 중 제외)·신호기. 임페일러·드론은 제외, 주입 중·이미 들린 개체 제외
+  function carriable(world) {
+    return world.query('Unit', 'Pos').filter(([id, u]) => {
+      if (!['ship', 'rocket', 'beacon'].includes(u.type)) return false;
+      if (u.type === 'rocket' && world.get(id, 'Rocket').state === 'flying') return false;
+      return !world.has(id, 'Inject') && !busyWith(world, id);
+    }).map(r => r[0]);
+  }
+  function massCarryGo(world, api, to) {
+    const ids = massCarry.ids.filter(id => world.alive.has(id) && carriable(world).includes(id));
+    const spots = NPhys.spreadTargets(to, ids.map(id => world.get(id, 'Body').r + 4)).map(freeSpot);
+    let ok = 0;
+    ids.forEach((id, i) => { if (startCarry(world, api, id, spots[i], true)) ok++; });
+    reportBatch(api, '일괄 수송', ok, ids.length - ok);
+    massCarry = null;
+  }
+  // 암반이 아닌 가장 가까운 지점 (내려놓을 곳)
+  function freeSpot(p) {
+    const ok = q => { let b = false; forCells(q.x - 12, q.y - 12, q.x + 12, q.y + 12, (gx, gy, wx, wy) => { if (solid(grid[gy * N + gx]) && Math.hypot(wx - q.x, wy - q.y) < 12) b = true; }); return !b; };
+    for (let r = 0; r < 400; r += 8)
+      for (let a = 0; a < Math.PI * 2; a += r ? 8 / r : 7) {
+        const q = { x: clamp(p.x + Math.cos(a) * r, -HALF + 40, HALF - 40), y: clamp(p.y + Math.sin(a) * r, -HALF + 40, HALF - 40) };
+        if (ok(q)) return q;
+      }
+    return p;
   }
   function startInject(world, id) {
     const P = NSandbox.state.params, f = world.get(id, 'Fuel');
@@ -888,6 +1087,7 @@
   function updateBottomBar(world, api) {
     const bar = api.bottomUI, P = api.params;
     const sel = world.query('Selectable', 'Unit').filter(r => r[1].sel);
+    if (sel.length !== 1 && cursorMode !== 'all') return modeBar(world, api);
     if (sel.length !== 1) { if (barSig) { bar.hidden = true; bar.innerHTML = ''; barSig = ''; } return; }
     const id = sel[0][0], type = sel[0][2].type;
     const inj = world.get(id, 'Inject'), towed = world.has(id, 'Towed');
@@ -987,6 +1187,7 @@
     };
   }
   // 테스트용 노출
-  NSandbox._td = { get grid() { return grid; }, N, CELL, HALF, ORE, fireRocket, tryPlaceRocket, startRecover, startCarry, canDrop, canCommand, sfx,
+  NSandbox._td = { get grid() { return grid; }, N, CELL, HALF, ORE, fireRocket, tryPlaceRocket, startRecover, startCarry, canDrop, canCommand, sfx, setMode, modeAllows, batchShips, batchRockets, batchDrones, batchBeacons, carriable, massCarryGo,
+                   setMassCarry: v => { massCarry = v; }, get cursorMode() { return cursorMode; },
                    setPlacing: v => { placing = v; } };
 })();

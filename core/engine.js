@@ -25,7 +25,7 @@
   // ---------- 씬 로드 ----------
   function loadScene(id) {
     state.scene?.teardown?.(state.world, api);
-    ui.sideUI.innerHTML = ''; ui.bottomUI.innerHTML = ''; ui.bottomUI.hidden = true;
+    ui.sideUI.innerHTML = ''; ui.bottomUI.innerHTML = ''; ui.bottomUI.hidden = true; ui.leftUI.innerHTML = '';
     const scene = scenes.find(s => s.id === id) || scenes[0];
     state.scene = scene;
     state.world = new NECS.World();
@@ -42,31 +42,64 @@
     ui.select.value = scene.id;
   }
 
+  // 파라미터 패널. params 항목에 page(탭 이름)·section(소제목)을 적으면 탭으로 나눠 보여 준다.
   function buildParamPanel(scene) {
     ui.params.innerHTML = '';
-    for (const [key, p] of Object.entries(scene.params || {})) {
-      const row = document.createElement('label');
-      row.className = 'param';
-      const name = document.createElement('span');
-      name.textContent = p.label || key;
-      const val = document.createElement('b');
-      let input;
-      if (typeof p.value === 'boolean') {
-        input = document.createElement('input'); input.type = 'checkbox'; input.checked = p.value;
-        input.onchange = () => { state.params[key] = input.checked; p.onChange?.(input.checked, api); };
-        val.textContent = '';
-      } else {
-        input = document.createElement('input'); input.type = 'range';
-        input.min = p.min ?? 0; input.max = p.max ?? 100; input.step = p.step ?? 1; input.value = p.value;
-        val.textContent = p.value;
-        input.oninput = () => {
-          const v = parseFloat(input.value); state.params[key] = v; val.textContent = v;
-          p.onChange?.(v, api);
-        };
-      }
-      row.append(name, val, input);
-      ui.params.append(row);
+    const entries = Object.entries(scene.params || {});
+    const pages = [...new Set(entries.map(([, p]) => p.page).filter(Boolean))];
+    let tabs = null, body = ui.params;
+    if (pages.length) {
+      if (!pages.includes(state.paramPage)) state.paramPage = pages[0];
+      tabs = document.createElement('div'); tabs.className = 'param-tabs';
+      body = document.createElement('div');
+      ui.params.append(tabs, body);
     }
+    const render = () => {
+      body.innerHTML = '';
+      if (tabs) {
+        tabs.innerHTML = '';
+        for (const pg of pages) {
+          const b = document.createElement('button'); b.textContent = pg;
+          if (pg === state.paramPage) b.className = 'active';
+          b.onclick = () => { state.paramPage = pg; render(); };
+          tabs.append(b);
+        }
+      }
+      let section = null;
+      for (const [key, p] of entries) {
+        if (tabs && p.page !== state.paramPage) continue;
+        if (p.section && p.section !== section) {
+          section = p.section;
+          const h = document.createElement('div'); h.className = 'param-section'; h.textContent = section; body.append(h);
+        }
+        body.append(paramRow(key, p));
+      }
+    };
+    render();
+  }
+  function paramRow(key, p) {
+    const row = document.createElement('label');
+    row.className = 'param';
+    const name = document.createElement('span');
+    name.textContent = p.label || key;
+    const val = document.createElement('b');
+    const cur = state.params[key];
+    let input;
+    if (typeof p.value === 'boolean') {
+      input = document.createElement('input'); input.type = 'checkbox'; input.checked = cur;
+      input.onchange = () => { state.params[key] = input.checked; p.onChange?.(input.checked, api); };
+      val.textContent = '';
+    } else {
+      input = document.createElement('input'); input.type = 'range';
+      input.min = p.min ?? 0; input.max = p.max ?? 100; input.step = p.step ?? 1; input.value = cur;
+      val.textContent = cur;
+      input.oninput = () => {
+        const v = parseFloat(input.value); state.params[key] = v; val.textContent = v;
+        p.onChange?.(v, api);
+      };
+    }
+    row.append(name, val, input);
+    return row;
   }
 
   // ---------- 씬에 넘기는 API ----------
@@ -77,6 +110,7 @@
     keys: state.keys,
     get sideUI() { return ui.sideUI; },     // 사이드바의 씬 전용 영역 (버튼, 카운터 등)
     get bottomUI() { return ui.bottomUI; }, // 화면 하단 바 (선택 유닛 정보 등)
+    get leftUI() { return ui.leftUI; },     // 화면 왼쪽 세로 도구 막대 (커서 모드 아이콘 등)
     log(msg, cls = '') {
       const line = document.createElement('div');
       line.className = 'logline ' + cls;
@@ -200,7 +234,32 @@
       params: document.getElementById('params'), log: document.getElementById('log'),
       stats: document.getElementById('stats'), select: document.getElementById('scene-select'),
       sideUI: document.getElementById('scene-ui'), bottomUI: document.getElementById('bottom-bar'),
+      leftUI: document.getElementById('left-bar'),
     };
+    // index.html은 Pages에 캐시되므로, 새로 생긴 UI 요소와 스타일은 여기서 만든다
+    if (!ui.leftUI) {
+      ui.leftUI = document.createElement('div'); ui.leftUI.id = 'left-bar';
+      document.getElementById('stage').append(ui.leftUI);
+    }
+    if (!document.getElementById('engine-style')) {
+      const st = document.createElement('style'); st.id = 'engine-style';
+      st.textContent = `
+        .param-tabs { display: flex; gap: 4px; margin-bottom: 10px; position: sticky; top: 0; }
+        .param-tabs button { flex: 1; padding: 5px 0; }
+        .param-tabs button.active { background: #24324a; border-color: #7fd1ff; color: #fff; }
+        .param-section { margin: 12px 0 6px; padding-bottom: 3px; border-bottom: 1px solid #222a36; color: #f1d9a6; font-weight: 600; font-size: 12px; }
+        .param-section:first-child { margin-top: 0; }
+        #left-bar { position: absolute; left: 10px; top: 50%; transform: translateY(-50%); display: flex; flex-direction: column; gap: 6px;
+          padding: 6px; background: rgba(13,15,20,.85); border: 1px solid #2a3140; border-radius: 8px; }
+        #left-bar:empty { display: none; }
+        #left-bar .tool { width: 52px; padding: 4px 0 2px; display: flex; flex-direction: column; align-items: center; gap: 1px;
+          font-size: 10px; line-height: 1.2; color: #97a1b3; }
+        #left-bar .tool svg { width: 30px; height: 30px; }
+        #left-bar .tool.active { background: #24324a; border-color: #7fd1ff; color: #fff; }
+        #left-bar .tool .n { color: #7fd1ff; font-variant-numeric: tabular-nums; }
+        #params { overflow: auto; max-height: 45vh; }`;
+      document.head.append(st);
+    }
     for (const s of scenes) {
       const o = document.createElement('option'); o.value = s.id; o.textContent = s.title; ui.select.append(o);
     }
