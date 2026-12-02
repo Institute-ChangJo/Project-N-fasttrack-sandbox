@@ -52,7 +52,8 @@
       <b>왼쪽 아이콘</b> → 커서 모드 전환(그 유닛만 선택됨) + 하단 바에 <b>일괄 명령</b> · <b>Esc</b> 일반 모드<br>
       임페일러·드릴쉽은 <b>드릴 방향을 맞춘 뒤 직진</b>하며 암반을 뚫는다 (신호기·수송 드론은 비행)<br>
       <b>드릴쉽 선택 후 광맥(청록색) 우클릭</b> → 채굴. 하단 바 <b>[복귀]</b> → 임페일러로 돌아와 광물 하역·연료 주입<br>
-      <b>[로켓 설치]</b> → 임페일러 주변 빈 땅 클릭. 로켓 선택 후 <b>우클릭 조준</b>, <b>[발사]/F</b><br>
+      <b>[로켓 설치]</b> → 임페일러 주변 빈 땅 클릭. 로켓 선택 후 <b>우클릭 조준</b>(여러 기면 평행 조준), <b>[발사]/F</b> · 로켓 모드 하단 바 <b>[일괄 발사]</b><br>
+      드론 모드 <b>[일괄 수송 후 정렬]</b> → 로켓 범위 드래그 → 지점 클릭: 터널이 겹치지 않게 가로 한 줄로 정렬<br>
       로켓 하단 바 <b>[드론 운반]</b> → 놓을 곳 클릭: 수송 드론이 들고 가서 설치 (드론 1기 = 유닛 1기)<br>
       연료가 바닥난 드릴쉽·발사한 로켓·신호 두절 유닛 → 하단 바 <b>[회수]</b>(수송 드론) / <b>[폐기]</b><br>
       회수된 드릴쉽·로켓은 임페일러에서 <b>연료 주입</b> (주입 중 명령 불가) · 드릴쉽은 신호 없이도 명령 가능<br>
@@ -161,6 +162,7 @@
             const to = tm.carryTo;
             if (dist(bp, to) < 6 || (!tm.target && dist(bp, to) < 30)) {
               p.x = to.x; p.y = to.y;
+              if (tm.alignAng !== undefined && w.has(id, 'Rocket')) w.get(id, 'Rocket').ang = tm.alignAng;
               w.remove(id, 'Towed'); endRecover(w, t.by);
               // 내려놓은 곳이 신호권 밖이면 드론은 스스로 가장 가까운 신호권으로 돌아옴
               if (!w.get(t.by, 'Receiver')?.linked) tm.target = nearestLive(w, bp);
@@ -343,10 +345,11 @@
         if (massCarry.phase === 'box') {
           const box = { x0: Math.min(start.x, m.x), x1: Math.max(start.x, m.x), y0: Math.min(start.y, m.y), y1: Math.max(start.y, m.y) };
           if (box.x1 - box.x0 < 6 || box.y1 - box.y0 < 6) { api.log('일괄 수송: 드래그로 범위를 지정하세요', 'warn'); return; }
-          const ids = carriable(world).filter(id => { const p = world.get(id, 'Pos'); return p.x >= box.x0 && p.x <= box.x1 && p.y >= box.y0 && p.y <= box.y1; });
-          if (!ids.length) { api.log('범위 안에 옮길 수 있는 개체 없음', 'warn'); return; }
-          massCarry = { phase: 'dest', ids };
-          api.log(`일괄 수송: ${ids.length}기 지정 — 옮길 지점을 클릭`);
+          const pool = massCarry.align ? alignable(world) : carriable(world);
+          const ids = pool.filter(id => { const p = world.get(id, 'Pos'); return p.x >= box.x0 && p.x <= box.x1 && p.y >= box.y0 && p.y <= box.y1; });
+          if (!ids.length) { api.log(massCarry.align ? '범위 안에 정렬할 수 있는 채굴 로켓(발사 대기) 없음' : '범위 안에 옮길 수 있는 개체 없음', 'warn'); return; }
+          massCarry = { phase: 'dest', ids, align: massCarry.align };
+          api.log(`${massCarry.align ? '일괄 수송 후 정렬' : '일괄 수송'}: ${ids.length}기 지정 — ${massCarry.align ? '정렬할 줄의 가운데를' : '옮길 지점을'} 클릭`);
         } else massCarryGo(world, api, { x: m.x, y: m.y });
         return;
       }
@@ -375,8 +378,16 @@
       }
       if (e.button !== 2) return;
       const sel = world.query('Selectable', 'Pos').filter(r => r[1].sel).filter(([id]) => canCommand(world, api, id));
-      for (const [id, , p] of sel) { // 로켓: 조준
-        const r = world.get(id, 'Rocket'); if (r) r.ang = Math.atan2(m.y - p.y, m.x - p.x);
+      const rks = sel.filter(([id]) => world.has(id, 'Rocket'));
+      if (rks.length === 1) { const [[id, , p]] = rks; world.get(id, 'Rocket').ang = Math.atan2(m.y - p.y, m.x - p.x); }
+      else if (rks.length > 1) {
+        // 여러 기: 한 점으로 모이지 않도록 무리 중심 → 클릭 지점 방향으로 모두 평행 조준
+        const cx = rks.reduce((a, r) => a + r[2].x, 0) / rks.length, cy = rks.reduce((a, r) => a + r[2].y, 0) / rks.length;
+        const ang = Math.atan2(m.y - cy, m.x - cx);
+        for (const [id] of rks) world.get(id, 'Rocket').ang = ang;
+        const n = overlapPairs(world, rks.map(r => r[0]), ang);
+        if (n) api.log(`로켓 ${rks.length}기 평행 조준 — 터널이 겹치는 로켓 ${n}쌍 (드론 [일괄 수송 후 정렬]로 가로 정렬 권장)`, 'warn');
+        else api.log(`로켓 ${rks.length}기 평행 조준 — 겹치는 터널 없음`, 'ok');
       }
       const units = sel.filter(([id]) => !world.has(id, 'Rocket'));
       if (!units.length) return;
@@ -457,14 +468,19 @@
       }
       // 일괄 수송 대상 표시
       if (massCarry) {
-        const ids = massCarry.phase === 'dest' ? massCarry.ids : carriable(world);
+        const ids = massCarry.phase === 'dest' ? massCarry.ids : massCarry.align ? alignable(world) : carriable(world);
         c.strokeStyle = massCarry.phase === 'dest' ? '#f1c46b' : 'rgba(241,196,107,0.35)'; c.lineWidth = 1.5; c.setLineDash([3, 3]);
         for (const id of ids) {
           const p = world.get(id, 'Pos'); if (!p) continue;
           c.beginPath(); c.arc(p.x, p.y, world.get(id, 'Body').r + 6, 0, Math.PI * 2); c.stroke();
         }
         c.setLineDash([]);
-        if (massCarry.phase === 'dest') {
+        if (massCarry.phase === 'dest' && massCarry.align) { // 가로 한 줄 미리보기 + 조준 방향(위)
+          for (const q of alignRow(massCarry.ids.length, m, P)) {
+            c.globalAlpha = 0.18; c.fillStyle = '#f1c46b'; c.fillRect(q.x - P.rocketBore, q.y - 120, P.rocketBore * 2, 120); c.globalAlpha = 1;
+            drawRocket(c, q, -Math.PI / 2, { alpha: 0.6 });
+          }
+        } else if (massCarry.phase === 'dest') {
           c.strokeStyle = 'rgba(241,196,107,0.8)'; c.beginPath(); c.arc(m.x, m.y, 10 + 4 * Math.sqrt(massCarry.ids.length), 0, Math.PI * 2); c.stroke();
         }
       }
@@ -523,7 +539,12 @@
       c.fillStyle = lost ? '#ff8a8a' : '#8fe3b0'; c.fillText(`신호 연결 ${rs.length - lost} / 두절 ${lost}`, 12, y); y += 20;
       if (placing) { c.fillStyle = '#ffb36b'; c.fillText('로켓 설치: 임페일러 주변 빈 땅을 클릭 (우클릭/Esc 취소)', 12, y); y += 20; }
       if (carryPick) { c.fillStyle = '#f1c46b'; c.fillText('로켓 운반: 수송 드론이 내려놓을 빈 땅을 클릭 (우클릭/Esc 취소)', 12, y); y += 20; }
-      if (massCarry) { c.fillStyle = '#f1c46b'; c.fillText(massCarry.phase === 'box' ? '일괄 수송: 옮길 범위를 드래그 (우클릭/Esc 취소)' : `일괄 수송: ${massCarry.ids.length}기 — 옮길 지점을 클릭 (우클릭/Esc 취소)`, 12, y); y += 20; }
+      if (massCarry) {
+        const nm = massCarry.align ? '일괄 수송 후 정렬' : '일괄 수송';
+        c.fillStyle = '#f1c46b';
+        c.fillText(massCarry.phase === 'box' ? `${nm}: ${massCarry.align ? '정렬할 채굴 로켓' : '옮길'} 범위를 드래그 (우클릭/Esc 취소)`
+          : `${nm}: ${massCarry.ids.length}기 — ${massCarry.align ? '가로 한 줄의 가운데를' : '옮길 지점을'} 클릭 (우클릭/Esc 취소)`, 12, y); y += 20;
+      }
       if (api.params.sfxOn && sfx.ctx?.state !== 'running') { c.fillStyle = '#7d8799'; c.fillText('효과음은 화면을 한 번 클릭하면 켜짐', 12, y); }
       updateSidebar(world, api);
       updateLeftBar(world);
@@ -623,7 +644,7 @@
   function endRecover(world, id) {
     const m = world.get(id, 'Mover'); if (!m) return;
     if (m.towing) world.remove(m.towing, 'Towed');
-    m.mode = null; m.towing = null; m.target = null; m.carryTo = null;
+    m.mode = null; m.towing = null; m.target = null; m.carryTo = null; m.alignAng = undefined;
   }
   // 회수된 유닛이 캔 광물 → 임페일러 인벤토리
   function deposit(world, id) {
@@ -642,11 +663,12 @@
     }
     return best;
   }
-  function startCarry(world, api, unitId, to, quiet) {
+  function startCarry(world, api, unitId, to, quiet, alignAng) {
     const best = idleDrone(world, world.get(unitId, 'Pos'), unitId);
     if (!best) { if (!quiet) api.log('운반 가능한 수송 드론 없음 (연결된 대기 드론 필요)', 'warn'); return false; }
     const m = world.get(best, 'Mover');
     m.mode = 'carry'; m.towing = unitId; m.carryTo = to; m.target = { ...world.get(unitId, 'Pos') }; m.stuck = 0; m.lastD = undefined;
+    m.alignAng = alignAng;
     if (!quiet) api.log(`${label(world, best)} 운반 모드 — ${label(world, unitId)}를 들러 출동`);
     return true;
   }
@@ -732,13 +754,16 @@
       const ready = ids.filter(id => world.get(id, 'Rocket').state === 'ready').length, spent = ids.filter(id => world.get(id, 'Rocket').state === 'spent').length;
       const ore = ids.reduce((a, id) => a + world.get(id, 'Rocket').ore, 0);
       info = `${ids.length}기 · 발사 대기 ${ready} · 연료 소진 ${spent} · 캔 광물 ${ore}`;
+      btn('일괄 발사', '설치된(발사 대기) 채굴 로켓을 모두 발사 — 신호가 닿는 로켓만', () => batchFire(world, api), ready === 0);
       btn('일괄 회수', '연료가 소진된 로켓과 신호가 끊긴 로켓을 수송 드론이 회수', () => batchRockets(world, api));
     } else if (cursorMode === 'drone') {
       const busy = ids.filter(id => world.get(id, 'Mover').mode).length, lost = ids.filter(lostOf).length;
       info = `${ids.length}기 · 대기 ${ids.length - busy - lost} · 임무 중 ${busy} · 두절 ${lost}`;
       btn('일괄 회수', '대기 중인 드론은 임페일러 곁으로 복귀, 신호가 끊긴 드론은 다른 드론이 회수', () => batchDrones(world, api));
-      btn(massCarry ? '일괄 수송 지정 중…' : '일괄 수송', '드래그로 범위를 지정한 뒤 옮길 지점을 클릭 — 범위 안 개체를 드론 1기당 1기씩 들어 옮김',
+      btn(massCarry && !massCarry.align ? '일괄 수송 지정 중…' : '일괄 수송', '드래그로 범위를 지정한 뒤 옮길 지점을 클릭 — 범위 안 개체를 드론 1기당 1기씩 들어 옮김',
           () => { massCarry = { phase: 'box' }; placing = false; carryPick = null; api.log('일괄 수송: 옮길 범위를 드래그'); }, !!massCarry);
+      btn(massCarry?.align ? '정렬 지정 중…' : '일괄 수송 후 정렬', '드래그로 채굴 로켓 범위를 지정한 뒤 줄의 가운데를 클릭 — 터널이 겹치지 않는 간격으로 가로 한 줄 정렬, 조준은 위쪽',
+          () => { massCarry = { phase: 'box', align: true }; placing = false; carryPick = null; api.log('일괄 수송 후 정렬: 정렬할 채굴 로켓 범위를 드래그'); }, !!massCarry);
     } else if (cursorMode === 'beacon') {
       const lost = ids.filter(lostOf).length;
       info = `${ids.length}기 · 연결 ${ids.length - lost} · 벗어남 ${lost}`;
@@ -767,6 +792,16 @@
       } else if (startRecover(world, api, id, true)) ok++; else short++;
     }
     reportBatch(api, '드릴쉽 일괄 회수', ok, short);
+  }
+  function batchFire(world, api) {
+    const quiet = { params: api.params, log() {} };
+    let ok = 0, noSig = 0;
+    for (const [id, r] of world.query('Rocket')) {
+      if (r.state !== 'ready' || world.has(id, 'Inject') || busyWith(world, id)) continue;
+      if (!world.get(id, 'Receiver')?.linked) { noSig++; continue; }
+      fireRocket(world, quiet, id); ok++;
+    }
+    api.log(`로켓 일괄 발사: ${ok}기${noSig ? ` · 신호 두절로 ${noSig}기 발사 불가` : ''}`, noSig ? 'warn' : 'ok');
   }
   function batchRockets(world, api) {
     let ok = 0, short = 0;
@@ -807,7 +842,35 @@
       return !world.has(id, 'Inject') && !busyWith(world, id);
     }).map(r => r[0]);
   }
+  // 정렬 대상: 발사 대기 중인 채굴 로켓
+  function alignable(world) {
+    return carriable(world).filter(id => world.get(id, 'Rocket')?.state === 'ready');
+  }
+  // 가로 한 줄 위치: 터널 폭(반폭×2)에 여유를 더한 간격 → 위로 쏘면 터널이 서로 겹치지 않음
+  function alignRow(n, c, P) {
+    const gap = Math.max(26, P.rocketBore * 2 + 8);
+    return Array.from({ length: n }, (_, i) => ({ x: clamp(c.x + (i - (n - 1) / 2) * gap, -HALF + 40, HALF - 40), y: clamp(c.y, -HALF + 40, HALF - 40) }));
+  }
+  // 평행 조준했을 때 터널이 겹치는 로켓 쌍 수
+  function overlapPairs(world, ids, ang) {
+    const nx = -Math.sin(ang), ny = Math.cos(ang), W = NSandbox.state.params.rocketBore * 2;
+    let n = 0;
+    for (let i = 0; i < ids.length; i++) for (let j = i + 1; j < ids.length; j++) {
+      const a = world.get(ids[i], 'Pos'), b = world.get(ids[j], 'Pos');
+      if (Math.abs((b.x - a.x) * nx + (b.y - a.y) * ny) < W) n++;
+    }
+    return n;
+  }
   function massCarryGo(world, api, to) {
+    if (massCarry.align) {
+      const ids = massCarry.ids.filter(id => world.alive.has(id) && alignable(world).includes(id))
+        .sort((a, b) => world.get(a, 'Pos').x - world.get(b, 'Pos').x); // 왼쪽 로켓이 왼쪽 자리로 → 경로가 덜 엇갈림
+      const row = alignRow(ids.length, to, NSandbox.state.params);
+      let ok = 0;
+      ids.forEach((id, i) => { if (startCarry(world, api, id, row[i], true, -Math.PI / 2)) ok++; });
+      reportBatch(api, '일괄 수송 후 정렬', ok, ids.length - ok);
+      massCarry = null; return;
+    }
     const ids = massCarry.ids.filter(id => world.alive.has(id) && carriable(world).includes(id));
     const spots = NPhys.spreadTargets(to, ids.map(id => world.get(id, 'Body').r + 4)).map(freeSpot);
     let ok = 0;
@@ -1185,7 +1248,7 @@
     };
   }
   // 테스트용 노출
-  NSandbox._td = { get grid() { return grid; }, N, CELL, HALF, ORE, fireRocket, tryPlaceRocket, startRecover, startCarry, canDrop, canCommand, sfx, setMode, modeAllows, batchShips, batchRockets, batchDrones, batchBeacons, carriable, massCarryGo,
+  NSandbox._td = { get grid() { return grid; }, N, CELL, HALF, ORE, fireRocket, tryPlaceRocket, startRecover, startCarry, canDrop, canCommand, sfx, setMode, modeAllows, batchShips, batchRockets, batchDrones, batchBeacons, batchFire, carriable, alignable, massCarryGo, overlapPairs,
                    setMassCarry: v => { massCarry = v; }, get cursorMode() { return cursorMode; },
                    setPlacing: v => { placing = v; } };
 })();
