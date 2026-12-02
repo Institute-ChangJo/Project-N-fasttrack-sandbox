@@ -13,6 +13,8 @@
 // - 신호기: #1과 동일 (체인 중계, 두절 유닛은 마지막 명령만 수행 후 명령 불가 → 회수/폐기)
 //   단, 채굴 드릴쉽은 신호가 닿지 않아도 명령 가능. 임페일러는 신호와 무관
 // - 땅이 파일 때마다 작은 '톡' 효과음
+// - 임페일러 전체 이동: 체인 시프트(기본) = 임페일러가 움직이는 동안 '구조물'·'타워' 유형 유닛이 체인으로 결속되어 함께 이동,
+//   정지하면 해제. 관성 항행 = 임페일러만 단독 이동. 신호기는 타워 유형 (두절된 신호기도 결속, 들려 있는 유닛은 제외)
 // 가정(기획 미정 부분)
 // - 드릴이 암반에 닿아 있는 동안 전진이 느려지고, 선회 중 선체가 걸리면 걸린 부분을 갈아내며 느리게 돎
 // - 암반은 모두 같은 단단함. 광물 칸을 뚫으면 드릴쉽은 적재, 임페일러는 바로 저장
@@ -36,6 +38,9 @@
     beacon: { r: 7, color: '#9be37b', speedKey: 'beaconSpeed', mass: 3, maxKey: 'maxBeacons', prefix: 'S' },
   };
   const NAMES = { impaler: '임페일러', ship: '드릴쉽', rocket: '로켓', drone: '수송 드론', beacon: '신호기' };
+  // 유닛 유형 — 체인 시프트는 구조물(structure)·타워(tower)만 결속
+  const CATEGORY = { ship: 'mining', rocket: 'mining', drone: 'drone', beacon: 'tower' };
+  const CHAINED_CATEGORIES = ['structure', 'tower'];
   const MINE_RADIUS = 160; // 채굴 지점에서 광물을 찾는 반경
 
   let grid, shade, img, off, octx, dirty = true;
@@ -51,6 +56,7 @@
       <b>클릭/드래그</b> 선택 · <b>우클릭</b> 이동 명령 · 유닛 하나를 클릭하면 하단 바에 정보 표시<br>
       <b>왼쪽 아이콘</b> → 커서 모드 전환(그 유닛만 선택됨) + 하단 바에 <b>일괄 명령</b> · <b>Esc</b> 일반 모드<br>
       임페일러·드릴쉽은 <b>드릴 방향을 맞춘 뒤 직진</b>하며 암반을 뚫는다 (신호기·수송 드론은 비행)<br>
+      <b>임페일러 클릭</b> → 하단 바 전체 이동 모드: <b>체인 시프트</b>(기본, 구조물·타워=신호기가 함께 이동) / <b>관성 항행</b>(단독)<br>
       <b>드릴쉽 선택 후 광맥(청록색) 우클릭</b> → 채굴. 하단 바 <b>[복귀]</b> → 임페일러로 돌아와 광물 하역·연료 주입<br>
       <b>[로켓 설치]</b> → 임페일러 주변 빈 땅 클릭. 로켓 선택 후 <b>우클릭 조준</b>(여러 기면 평행 조준), <b>[발사]/F</b> · 로켓 모드 하단 바 <b>[일괄 발사]</b><br>
       드론 모드 <b>[일괄 수송 후 정렬]</b> → 로켓 범위 드래그 → 지점 클릭: 터널이 겹치지 않게 가로 한 줄로 정렬<br>
@@ -104,7 +110,8 @@
 
       world.create({ Pos: { x: 0, y: 0 }, Body: { r: KINDS.impaler.r, label: '임페일러' }, Unit: { type: 'impaler' },
                      Selectable: { sel: false }, Solid: { mass: 1000 }, Emitter: {},
-                     Drill: { kind: 'impaler', ang: 0, target: null, state: 'idle', drilling: false, grinding: false } });
+                     Drill: { kind: 'impaler', ang: 0, target: null, state: 'idle', drilling: false, grinding: false },
+                     Nav: { mode: 'chain', chained: [], snapT: 0 } }); // 전체 이동: chain=체인 시프트(기본), inertia=관성 항행
       generate(world, P);
       // 시작 상태: 드릴쉽 2/2, 수송 드론 5/5, 신호기 2/3, 로켓 0/3
       spawnShip(world, { x: -95, y: -55 }); spawnShip(world, { x: -95, y: 55 });
@@ -234,7 +241,7 @@
       world.system('drill-move', (w, dt) => {
         for (const [id, d, p] of w.query('Drill', 'Pos')) {
           const K = KINDS[d.kind];
-          d.drilling = d.grinding = false;
+          d.drilling = d.grinding = false; d.step = null;
           if (w.has(id, 'Towed') || w.has(id, 'Inject')) { d.state = 'idle'; continue; }
           const fuel = w.get(id, 'Fuel');
           if (fuel && fuel.cur <= 0) { d.target = null; d.state = 'idle'; continue; }
@@ -256,6 +263,7 @@
             }
             const nx = clamp(p.x + c * s, -HALF + 40, HALF - 40), ny = clamp(p.y + sn * s, -HALF + 40, HALF - 40);
             if (nx !== p.x + c * s || ny !== p.y + sn * s) { d.target = null; api.log(`${label(w, id)} 맵 가장자리 — 정지`, 'warn'); }
+            d.step = { x: nx - p.x, y: ny - p.y };
             p.x = nx; p.y = ny;
           }
           if (fuel) { // 드릴쉽 연료: 움직이는 동안 소모, 굴착·갈아내기 중엔 더 많이
@@ -271,6 +279,26 @@
       });
 
       // --- 비행 이동 (신호기·수송 드론, #1과 동일) ---
+      // --- 임페일러 전체 이동(체인 시프트): 임페일러가 움직이는 동안 구조물·타워가 체인으로 결속되어 함께 이동 ---
+      world.system('chain', (w, dt) => {
+        const imp = impaler(w); if (!imp) return;
+        const nav = w.get(imp, 'Nav'), d = w.get(imp, 'Drill');
+        const moving = d.state === 'turn' || d.state === 'go';
+        if (nav.mode === 'chain' && moving) {
+          if (!nav.chained.length) { // 결속 시작
+            nav.chained = w.query('Unit').filter(([id, u]) => chainable(w, id, u)).map(r => r[0]);
+            nav.snapT = 0;
+            for (const id of nav.chained) { const um = w.get(id, 'Mover'); if (um) { um.target = null; um.lastD = undefined; } }
+            if (nav.chained.length) api.log(`체인 시프트 — ${nav.chained.length}기 결속`);
+          }
+          nav.snapT += dt;
+          nav.chained = nav.chained.filter(id => w.alive.has(id) && !w.has(id, 'Towed') && !busyWith(w, id));
+          if (d.step) for (const id of nav.chained) { const p = w.get(id, 'Pos'); p.x += d.step.x; p.y += d.step.y; }
+        } else if (nav.chained.length) { // 정지하거나 관성 항행으로 전환 → 해제
+          api.log(`체인 해제 — ${nav.chained.length}기`); nav.chained = [];
+        }
+      });
+
       world.system('fly', (w, dt) => {
         for (const [id, m, p] of w.query('Mover', 'Pos')) {
           if (!m.target || w.has(id, 'Towed')) continue;
@@ -482,6 +510,18 @@
           }
         } else if (massCarry.phase === 'dest') {
           c.strokeStyle = 'rgba(241,196,107,0.8)'; c.beginPath(); c.arc(m.x, m.y, 10 + 4 * Math.sqrt(massCarry.ids.length), 0, Math.PI * 2); c.stroke();
+        }
+      }
+      { // 체인 시프트 결속선: 0.2초 동안 임페일러에서 뻗어 나가 달라붙음
+        const imp = impaler(world), nav = imp && world.get(imp, 'Nav');
+        if (nav?.chained.length) {
+          const ip = world.get(imp, 'Pos'), k = Math.min(1, nav.snapT / 0.2);
+          c.strokeStyle = 'rgba(201,163,91,0.8)'; c.lineWidth = 2; c.setLineDash([3, 3]);
+          for (const id of nav.chained) {
+            const q = world.get(id, 'Pos'); if (!q) continue;
+            c.beginPath(); c.moveTo(ip.x, ip.y); c.lineTo(ip.x + (q.x - ip.x) * k, ip.y + (q.y - ip.y) * k); c.stroke();
+          }
+          c.setLineDash([]);
         }
       }
       // 견인 줄
@@ -915,6 +955,7 @@
     if (mm === 'recover' || mm === 'carry') { api.log(`${label(world, id)}: ${mm === 'carry' ? '운반' : '회수'} 모드 중 — 명령 불가`, 'warn'); return false; }
     if (needsFuel(world, id)) { api.log(`${label(world, id)}: 연료 소진 — 회수 필요`, 'warn'); return false; }
     if (u !== 'impaler' && u !== 'ship' && !world.get(id, 'Receiver')?.linked) { api.log(`${label(world, id)}: 명령 불가 (신호 두절)`, 'warn'); return false; }
+    if (isChained(world, id)) { api.log(`${label(world, id)}: 체인 결속 중 — 명령 불가`, 'warn'); return false; }
     return true;
   }
 
@@ -1172,6 +1213,16 @@
       }
       parts.push(`드릴 방향 ${Math.round(toDeg(d.ang) / 5) * 5}°`);
       if (type === 'ship' && lost) parts.push('<span class="rec">신호권 밖 (명령 가능)</span>');
+      if (type === 'impaler') {
+        const nav = world.get(id, 'Nav');
+        parts.push(`전체 이동 · ${nav.mode === 'chain' ? '체인 시프트' : '관성 항행'}${nav.chained.length ? ` · ${nav.chained.length}기 결속 중` : ''}`);
+        for (const [mode, name, tip] of [['chain', '체인 시프트', '구조물·타워(신호기)를 체인으로 묶어 함께 이동'], ['inertia', '관성 항행', '임페일러만 단독 이동']]) {
+          const b = document.createElement('button'); b.textContent = name; b.title = tip;
+          if (nav.mode === mode) b.className = 'active';
+          b.onclick = () => { if (nav.mode !== mode) { nav.mode = mode; api.log(`항행 모드: ${name}`); } barSig = ''; };
+          buttons.push(b);
+        }
+      }
     } else if (type === 'rocket') {
       const r = world.get(id, 'Rocket');
       parts.push(r.state === 'spent' ? '<span class="lost">연료 소진</span>' : `조준 ${Math.round(toDeg(r.ang) / 5) * 5}° · 사거리 ${P.rocketRange}px`);
@@ -1189,6 +1240,7 @@
       const mm = world.get(id, 'Mover');
       if (mm.mode === 'recover') parts.push('<span class="rec">회수 모드</span>');
       if (mm.mode === 'carry') parts.push('<span class="rec">운반 중</span>');
+      if (isChained(world, id)) parts.push('<span class="rec">체인 결속 중</span>');
     }
     if (fuel && !world.has(id, 'Rocket')) parts.push(`연료 ${Math.ceil(fuel.cur)}/${fuel.max}`);
     if (inj) parts.push(`<span class="rec">연료 주입 중 ${Math.floor(inj.t / inj.dur * 10) * 10}% — 명령 불가</span>`);
@@ -1205,13 +1257,17 @@
       buttons = [rec, del];
     }
     const html = `<span class="uname">${label(world, id)}</span><span class="ustat">${parts.join(' · ')}</span>`;
-    const sig = [id, html, buttons.map(b => b.textContent + b.disabled).join()].join('|');
+    const sig = [id, html, buttons.map(b => b.textContent + b.disabled + b.className).join()].join('|');
     if (sig === barSig) return;
     barSig = sig; bar.hidden = false; bar.innerHTML = html; bar.append(...buttons);
   }
 
   // ---------- 유틸 ----------
   function impaler(w) { return w.query('Unit').find(r => r[1].type === 'impaler')?.[0]; }
+  function chainable(w, id, u) {
+    return CHAINED_CATEGORIES.includes(CATEGORY[u.type]) && !w.has(id, 'Towed') && !busyWith(w, id);
+  }
+  function isChained(w, id) { const imp = impaler(w); return !!imp && w.get(imp, 'Nav').chained.includes(id); }
   function countOf(w, type) { return w.query('Unit').filter(r => r[1].type === type).length; }
   function label(w, id) { const u = w.get(id, 'Unit'), b = w.get(id, 'Body'); return u.type === 'impaler' ? '임페일러' : `${NAMES[u.type]} ${b.label}`; }
   function dist(a, b) { return Math.hypot(a.x - b.x, a.y - b.y); }
@@ -1248,7 +1304,7 @@
     };
   }
   // 테스트용 노출
-  NSandbox._td = { get grid() { return grid; }, N, CELL, HALF, ORE, fireRocket, tryPlaceRocket, startRecover, startCarry, canDrop, canCommand, sfx, setMode, modeAllows, batchShips, batchRockets, batchDrones, batchBeacons, batchFire, carriable, alignable, massCarryGo, overlapPairs,
+  NSandbox._td = { get grid() { return grid; }, N, CELL, HALF, ORE, fireRocket, tryPlaceRocket, startRecover, startCarry, canDrop, canCommand, sfx, setMode, modeAllows, isChained, batchShips, batchRockets, batchDrones, batchBeacons, batchFire, carriable, alignable, massCarryGo, overlapPairs,
                    setMassCarry: v => { massCarry = v; }, get cursorMode() { return cursorMode; },
                    setPlacing: v => { placing = v; } };
 })();
