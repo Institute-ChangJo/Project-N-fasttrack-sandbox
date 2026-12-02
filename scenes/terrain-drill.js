@@ -2,10 +2,13 @@
 // 기획 근거
 // - 지형: 맵 곳곳에 돌 뭉치(암반)가 생성되고, 일부는 광물이 섞인 광맥
 // - 임페일러: 짧은 연필 모양의 거대한 굴착선. 드릴 방향을 목적지로 맞춘 뒤 직진하며 암반을 뚫음
-// - 채굴 드릴쉽: 작은 굴착선. 같은 방식으로 뚫으며 이동하고 광물을 캐서 임페일러로 운반.
+// - 채굴 드릴쉽: 작은 굴착선. 같은 방식으로 뚫으며 이동하고 광물을 캐서 싣고 다님 (자동 귀환 없음).
+//   하단 바 [복귀]로 임페일러에 돌아오면 광물 하역 + 연료 주입.
 //   연료 효율이 높아 오래 쓰지만, 연료가 바닥나면 멈추고 수송 드론이 회수해야 함
 // - 채굴 로켓: 설치해 두었다가 발사해 일직선 터널을 빠르게 뚫음. 한 번 발사하면 연료를 전부 소모하고
-//   터널 끝에 멈추며, 수송 드론이 회수해야 함
+//   터널 끝에 멈추며, 수송 드론이 회수해야 함. 수송 드론이 들고 가서 먼 곳에 설치할 수도 있음
+// - 로켓·드릴쉽이 캔 광물은 각자 표시되고, 임페일러로 회수될 때 전부 임페일러 인벤토리에 저장
+// - 수송 드론 1기는 유닛 1기만 들 수 있음
 // - 회수된 드릴쉽·로켓은 임페일러에서 연료 주입을 받아야 재사용 가능. 주입 중에는 상호작용 불가
 // - 신호기: #1과 동일 (체인 중계, 두절 유닛은 마지막 명령만 수행 후 명령 불가 → 회수/폐기)
 //   단, 채굴 드릴쉽은 신호가 닿지 않아도 명령 가능. 임페일러는 신호와 무관
@@ -13,9 +16,9 @@
 // 가정(기획 미정 부분)
 // - 드릴이 암반에 닿아 있는 동안 전진이 느려지고, 선회 중 선체가 걸리면 걸린 부분을 갈아내며 느리게 돎
 // - 암반은 모두 같은 단단함. 광물 칸을 뚫으면 드릴쉽은 적재, 임페일러는 바로 저장
-// - 드릴쉽은 적재량이 차면 임페일러로 돌아와 하역하고, 그때 연료도 주입받은 뒤 다시 채굴하러 감
+// - 드릴쉽 적재량은 무제한. 채굴 지점의 광물이 바닥나면 그 자리에서 대기
+// - 드론이 운반 중인 로켓은 신호 없이도 목적지까지 감. 단, 설치한 뒤 조준·발사에는 신호가 필요
 // - 수송 드론·신호기는 비행 유닛이라 지형에 막히지 않음. 견인되는 유닛도 들려서 지형 위로 이동
-// - 로켓이 뚫은 광물은 회수되지 않음. 설치한 로켓은 옮길 수 없고 조준만 가능
 (function () {
   const CELL = 8, N = 400, HALF = N * CELL / 2;
   const EMPTY = 0, ROCK = 1, DUG = 2, ORE = 3;
@@ -37,7 +40,7 @@
 
   let grid, shade, img, off, octx, dirty = true;
   let seed = (Math.random() * 1e9) | 0;
-  let barSig = '', serial = {}, placing = false;
+  let barSig = '', serial = {}, placing = false, carryPick = null; // carryPick: 운반 위치를 고르는 중인 로켓 id
 
   NSandbox.register({
     id: 'terrain-drill',
@@ -45,8 +48,9 @@
     desc: `
       <b>클릭/드래그</b> 선택 · <b>우클릭</b> 이동 명령 · 유닛 하나를 클릭하면 하단 바에 정보 표시<br>
       임페일러·드릴쉽은 <b>드릴 방향을 맞춘 뒤 직진</b>하며 암반을 뚫는다 (신호기·수송 드론은 비행)<br>
-      <b>드릴쉽 선택 후 광맥(청록색) 우클릭</b> → 채굴. 적재가 차면 임페일러로 돌아와 하역·연료 주입 후 다시 채굴<br>
+      <b>드릴쉽 선택 후 광맥(청록색) 우클릭</b> → 채굴. 하단 바 <b>[복귀]</b> → 임페일러로 돌아와 광물 하역·연료 주입<br>
       <b>[로켓 설치]</b> → 임페일러 주변 빈 땅 클릭. 로켓 선택 후 <b>우클릭 조준</b>, <b>[발사]/F</b><br>
+      로켓 하단 바 <b>[드론 운반]</b> → 놓을 곳 클릭: 수송 드론이 들고 가서 설치 (드론 1기 = 유닛 1기)<br>
       연료가 바닥난 드릴쉽·발사한 로켓·신호 두절 유닛 → 하단 바 <b>[회수]</b>(수송 드론) / <b>[폐기]</b><br>
       회수된 드릴쉽·로켓은 임페일러에서 <b>연료 주입</b> (주입 중 명령 불가) · 드릴쉽은 신호 없이도 명령 가능<br>
       <b>Space</b> 일시정지 · <b>0/1/2/3</b> 배속 · <b>WASD/휠 드래그</b> 카메라 · <b>R</b> 리셋(같은 지형)`,
@@ -66,7 +70,6 @@
       shipSpeed:    { label: '드릴쉽 속도',                      value: 70, min: 10, max: 250, step: 5 },
       shipDrillMul: { label: '드릴쉽 굴착 중 속도 배율',         value: 0.3, min: 0.05, max: 1, step: 0.05 },
       shipTurnRate: { label: '드릴쉽 선회 속도 (도/초)',         value: 120, min: 10, max: 360, step: 10 },
-      shipCargo:    { label: '드릴쉽 적재량 (광물 칸)',          value: 20, min: 1, max: 100 },
       shipFuel:     { label: '드릴쉽 연료 탱크',                 value: 100, min: 10, max: 500, step: 10 },
       shipBurn:     { label: '드릴쉽 연료 소모 (초당, 이동 중)', value: 0.6, min: 0, max: 10, step: 0.1 },
       shipBurnDrill:{ label: '드릴쉽 굴착 중 연료 소모 배율',    value: 2.5, min: 1, max: 10, step: 0.5 },
@@ -87,7 +90,7 @@
 
     setup(world, api) {
       const P = api.params;
-      barSig = ''; serial = {}; placing = false;
+      barSig = ''; serial = {}; placing = false; carryPick = null;
       world.fx = [];
       world.stats = { dug: 0, ore: 0, rockPct: 0, orePct: 0 };
       grid = new Uint8Array(N * N); shade = new Uint8Array(N * N);
@@ -128,16 +131,19 @@
       // --- 회수: 수송 드론이 대상에게 가서 견인 ---
       world.system('recover', w => {
         for (const [id, m, p] of w.query('Mover', 'Pos')) {
-          if (m.mode !== 'recover') continue;
+          if (m.mode !== 'recover' && m.mode !== 'carry') continue;
           const tp = w.get(m.towing, 'Pos');
-          if (!tp) { endRecover(w, id); api.log(`${label(w, id)} 회수 대상 소실 — 회수 모드 해제`, 'warn'); continue; }
+          if (!tp) { endRecover(w, id); api.log(`${label(w, id)} 대상 소실 — 임무 해제`, 'warn'); continue; }
           if (!w.has(m.towing, 'Towed')) {
             if (dist(p, tp) < w.get(id, 'Body').r + w.get(m.towing, 'Body').r + 6) {
-              w.add(m.towing, 'Towed', { by: id });
+              w.add(m.towing, 'Towed', { by: id, carry: m.mode === 'carry' });
               const tm = w.get(m.towing, 'Mover'), td = w.get(m.towing, 'Drill');
               if (tm) tm.target = null; if (td) { td.target = null; td.state = 'idle'; }
-              m.target = towDest(w, m.towing, p);
-              api.log(`${label(w, id)} → ${label(w, m.towing)} 견인 시작${needsFuel(w, m.towing) ? ' (임페일러로)' : ''}`);
+              if (m.mode === 'carry') { m.target = { ...m.carryTo }; api.log(`${label(w, id)} → ${label(w, m.towing)} 운반 시작`); }
+              else {
+                m.target = towDest(w, m.towing, p);
+                api.log(`${label(w, id)} → ${label(w, m.towing)} 견인 시작${needsFuel(w, m.towing) ? ' (임페일러로)' : ''}`);
+              }
             } else m.target = { x: tp.x, y: tp.y };
           }
         }
@@ -145,11 +151,21 @@
         for (const [id, t, p] of w.query('Towed', 'Pos')) {
           const bp = w.get(t.by, 'Pos'); if (!bp) { w.remove(id, 'Towed'); continue; }
           const tm = w.get(t.by, 'Mover'), r = w.get(id, 'Body').r;
-          if (needsFuel(w, id)) {
+          if (t.carry) {
+            // 운반: 목적지에 닿으면 그 자리에 설치
+            const to = tm.carryTo;
+            if (dist(bp, to) < 6 || (!tm.target && dist(bp, to) < 30)) {
+              p.x = to.x; p.y = to.y;
+              w.remove(id, 'Towed'); endRecover(w, t.by);
+              api.log(`${label(w, id)} 설치 완료 (운반)`, 'ok'); continue;
+            }
+            if (!tm.target) tm.target = { ...to };
+          } else if (needsFuel(w, id) || w.get(id, 'Miner')) {
             // 연료 소진 유닛 → 임페일러 옆에 내려놓고 연료 주입 시작
             if (ip && dist(p, ip) < KINDS.impaler.r + r + 40) {
               w.remove(id, 'Towed'); endRecover(w, t.by);
-              api.log(`${label(w, id)} 회수 완료 — 연료 주입 시작`, 'ok');
+              const got = deposit(w, id);
+              api.log(`${label(w, id)} 회수 완료${got ? ` — 광물 ${got} 인벤토리 저장` : ''} · 연료 주입 시작`, 'ok');
               startInject(w, id); continue;
             }
             tm.target = towDest(w, id, bp);
@@ -177,32 +193,28 @@
             const r = w.get(id, 'Rocket');
             if (r) { r.state = 'ready'; r.flown = 0; }
             const mn = w.get(id, 'Miner');
-            if (mn) mn.mode = mn.site ? 'mine' : 'idle';
-            api.log(`${label(w, id)} 연료 주입 완료${r ? ' — 다시 발사 가능' : mn?.site ? ' — 채굴 재개' : ''}`, 'ok');
+            if (mn) { mn.mode = 'idle'; mn.site = null; }
+            api.log(`${label(w, id)} 연료 주입 완료${r ? ' — 다시 발사 가능' : ''}`, 'ok');
           }
         }
       });
 
-      // --- 드릴쉽 채굴 루프: 채굴 → 귀환·하역(+연료 주입) → 다시 채굴 ---
+      // --- 드릴쉽: 채굴(자동 귀환 없음) / [복귀] 시 임페일러로 돌아와 하역 + 연료 주입 ---
       world.system('mining', w => {
         const imp = impaler(w), ip = imp && w.get(imp, 'Pos');
         for (const [id, mn, d, p] of w.query('Miner', 'Drill', 'Pos')) {
           if (w.has(id, 'Inject') || w.has(id, 'Towed') || w.get(id, 'Fuel').cur <= 0) continue;
-          if (mn.mode === 'mine') {
-            if (mn.cargo >= P.shipCargo) { mn.mode = 'return'; d.target = null; api.log(`${label(w, id)} 적재 완료 — 임페일러로 귀환`); }
-            else if (!d.target) {
-              const ore = nearestOre(mn.site, p);
-              if (ore) d.target = ore;
-              else if (mn.cargo > 0) { mn.mode = 'return'; mn.site = null; api.log(`${label(w, id)} 채굴 지점 고갈 — 남은 광물 싣고 귀환`, 'warn'); }
-              else { mn.mode = 'idle'; mn.site = null; api.log(`${label(w, id)} 채굴 지점에 광물 없음`, 'warn'); }
-            }
+          if (mn.mode === 'mine' && !d.target) {
+            const ore = nearestOre(mn.site, p);
+            if (ore) d.target = ore;
+            else { mn.mode = 'idle'; mn.site = null; api.log(`${label(w, id)} 채굴 지점 광물 바닥 — 대기 (광물 ${mn.cargo}, [복귀]로 회수)`, 'warn'); }
           }
           if (mn.mode === 'return') {
             if (!ip) { mn.mode = 'idle'; continue; }
             if (dist(ip, p) < KINDS.impaler.r + KINDS.ship.r + 14) {
-              w.stats.ore += mn.cargo;
-              api.log(`${label(w, id)} 광물 ${mn.cargo} 하역 (저장 ${w.stats.ore})`, 'ok');
-              mn.cargo = 0; d.target = null; mn.mode = mn.site ? 'mine' : 'idle';
+              const got = deposit(w, id);
+              api.log(`${label(w, id)} 복귀 — 광물 ${got} 인벤토리 저장 (총 ${w.stats.ore})`, 'ok');
+              d.target = null; mn.mode = 'idle'; mn.site = null;
               if (w.get(id, 'Fuel').cur < w.get(id, 'Fuel').max - 0.5) startInject(w, id);
             } else d.target = { x: ip.x, y: ip.y };
           }
@@ -241,7 +253,7 @@
             fuel.cur = Math.max(0, fuel.cur - P.shipBurn * (d.drilling || d.grinding ? P.shipBurnDrill : 1) * dt);
             if (fuel.cur <= 0) {
               d.target = null; d.state = 'idle';
-              const mn = w.get(id, 'Miner'); if (mn && mn.mode === 'return') mn.mode = mn.site ? 'mine' : 'idle';
+              const mn = w.get(id, 'Miner'); if (mn) { mn.mode = 'idle'; mn.site = null; }
               api.log(`${label(w, id)} 연료 고갈 — 정지. 수송 드론 회수 필요`, 'warn');
             }
           }
@@ -275,8 +287,8 @@
             const st = Math.min(4, total - moved);
             p.x += c * st; p.y += s * st; r.flown += st;
             f.cur = f.max * Math.max(0, 1 - r.flown / P.rocketRange);
-            const n = carveCircle(p.x, p.y, P.rocketBore);
-            if (n) { w.stats.dug += n; sfx.tick(false, 0.8); }
+            const [n, ore] = carveCircle(p.x, p.y, P.rocketBore);
+            if (n) { w.stats.dug += n; r.ore += ore; sfx.tick(ore > 0, 0.8); }
             if (r.flown >= P.rocketRange || Math.abs(p.x) > HALF - 20 || Math.abs(p.y) > HALF - 20) {
               r.state = 'spent'; f.cur = 0;
               w.add(id, 'Selectable', { sel: false }); w.add(id, 'Solid', { mass: 3 }); w.add(id, 'Receiver', { linked: true });
@@ -302,6 +314,7 @@
     onKey(world, api, e) {
       sfx.ensure();
       if (e.key === 'Escape' && placing) { placing = false; api.log('로켓 설치 취소'); }
+      if (e.key === 'Escape' && carryPick) { carryPick = null; api.log('로켓 운반 취소'); }
       if (e.key.toLowerCase() === 'f')
         for (const [id, s] of world.query('Selectable', 'Rocket')) if (s.sel) fireRocket(world, api, id);
     },
@@ -311,6 +324,14 @@
       if (placing) {
         if (e.button === 0) tryPlaceRocket(world, api, m);
         else if (e.button === 2) { placing = false; api.log('로켓 설치 취소'); }
+        return;
+      }
+      if (carryPick) {
+        if (e.button === 0) {
+          if (!world.alive.has(carryPick)) carryPick = null;
+          else if (!canDrop(world, m, carryPick)) api.log('여기에는 내려놓을 수 없음 (암반·유닛과 겹침·맵 밖)', 'warn');
+          else if (startCarry(world, api, carryPick, { x: m.x, y: m.y })) carryPick = null;
+        } else if (e.button === 2) { carryPick = null; api.log('로켓 운반 취소'); }
         return;
       }
       if (e.button === 0) {
@@ -339,7 +360,7 @@
       if (onOre) { // 드릴쉽: 채굴 명령
         for (const [id] of ships) {
           const mn = world.get(id, 'Miner');
-          mn.mode = mn.cargo >= P.shipCargo ? 'return' : 'mine'; mn.site = { x: m.x, y: m.y }; world.get(id, 'Drill').target = null;
+          mn.mode = 'mine'; mn.site = { x: m.x, y: m.y }; world.get(id, 'Drill').target = null;
         }
         api.log(`드릴쉽 ${ships.length}기 채굴 명령`);
       }
@@ -388,8 +409,10 @@
       }
       for (const [id, mv, p] of world.query('Mover', 'Pos')) {
         if (!mv.target) continue;
-        c.strokeStyle = mv.mode === 'recover' ? 'rgba(255,179,107,0.6)' : 'rgba(127,209,255,0.35)';
-        c.lineWidth = 1; c.setLineDash(mv.mode === 'recover' ? [4, 3] : []);
+        const busy = mv.mode === 'recover' || mv.mode === 'carry';
+        c.strokeStyle = mv.mode === 'carry' ? 'rgba(241,196,107,0.7)' : busy ? 'rgba(255,179,107,0.6)' : 'rgba(127,209,255,0.35)';
+        c.lineWidth = 1; c.setLineDash(busy ? [4, 3] : []);
+        if (mv.mode === 'carry') { c.beginPath(); c.arc(mv.carryTo.x, mv.carryTo.y, 12, 0, Math.PI * 2); c.stroke(); }
         c.beginPath(); c.moveTo(p.x, p.y); c.lineTo(mv.target.x, mv.target.y); c.stroke(); c.setLineDash([]);
       }
       // 로켓 설치 범위 / 고스트
@@ -399,6 +422,13 @@
         c.beginPath(); c.arc(ip.x, ip.y, P.installRange, 0, Math.PI * 2); c.stroke(); c.setLineDash([]);
         const ok = canPlace(world, P, m);
         drawRocket(c, m, Math.atan2(m.y - ip.y, m.x - ip.x), { alpha: ok ? 0.6 : 0.25, tint: ok ? null : '#ff6b6b' });
+      }
+      // 로켓 운반 위치 고르기
+      if (carryPick && world.alive.has(carryPick)) {
+        const ok = canDrop(world, m, carryPick), rp = world.get(carryPick, 'Pos');
+        c.strokeStyle = 'rgba(241,196,107,0.5)'; c.setLineDash([4, 4]); c.lineWidth = 1;
+        c.beginPath(); c.moveTo(rp.x, rp.y); c.lineTo(m.x, m.y); c.stroke(); c.setLineDash([]);
+        drawRocket(c, m, world.get(carryPick, 'Rocket').ang, { alpha: ok ? 0.6 : 0.25, tint: ok ? null : '#ff6b6b' });
       }
       // 견인 줄
       for (const [id, t, p] of world.query('Towed', 'Pos')) {
@@ -431,7 +461,7 @@
         else c.arc(p.x, p.y, b.r, 0, Math.PI * 2);
         c.fill();
         if (sel) { c.strokeStyle = '#fff'; c.lineWidth = 1.5; c.stroke(); }
-        if (mv.mode === 'recover') { c.strokeStyle = '#ffb36b'; c.lineWidth = 1.5; c.beginPath(); c.arc(p.x, p.y, b.r + 4, 0, Math.PI * 2); c.stroke(); }
+        if (mv.mode === 'recover' || mv.mode === 'carry') { c.strokeStyle = mv.mode === 'carry' ? '#f1c46b' : '#ffb36b'; c.lineWidth = 1.5; c.beginPath(); c.arc(p.x, p.y, b.r + 4, 0, Math.PI * 2); c.stroke(); }
         if (lost) { c.fillStyle = '#ff6b6b'; c.font = '10px sans-serif'; c.fillText('×', p.x + b.r, p.y - b.r); }
         label2(c, b.label, p.x, p.y + b.r + 12);
       }
@@ -451,9 +481,10 @@
       const lost = rs.filter(r => !r[1].linked).length;
       let y = 20;
       c.font = '13px sans-serif';
-      c.fillStyle = '#cfd6e4'; c.fillText(`광물 저장 ${world.stats.ore} · 굴착 ${world.stats.dug}칸 · 지형 시드 ${seed}`, 12, y); y += 20;
+      c.fillStyle = '#cfd6e4'; c.fillText(`임페일러 인벤토리: 광물 ${world.stats.ore} · 굴착 ${world.stats.dug}칸 · 지형 시드 ${seed}`, 12, y); y += 20;
       c.fillStyle = lost ? '#ff8a8a' : '#8fe3b0'; c.fillText(`신호 연결 ${rs.length - lost} / 두절 ${lost}`, 12, y); y += 20;
       if (placing) { c.fillStyle = '#ffb36b'; c.fillText('로켓 설치: 임페일러 주변 빈 땅을 클릭 (우클릭/Esc 취소)', 12, y); y += 20; }
+      if (carryPick) { c.fillStyle = '#f1c46b'; c.fillText('로켓 운반: 수송 드론이 내려놓을 빈 땅을 클릭 (우클릭/Esc 취소)', 12, y); y += 20; }
       if (api.params.sfxOn && sfx.ctx?.state !== 'running') { c.fillStyle = '#7d8799'; c.fillText('효과음은 화면을 한 번 클릭하면 켜짐', 12, y); }
       updateSidebar(world, api);
       updateBottomBar(world, api);
@@ -528,7 +559,7 @@
     serial.rocket = (serial.rocket || 0) + 1;
     world.create({ Pos: { x: m.x, y: m.y }, Body: { r: 9, label: 'R' + serial.rocket }, Unit: { type: 'rocket' },
       Selectable: { sel: false }, Solid: { mass: Infinity }, Receiver: { linked: true }, Fuel: { cur: 1, max: 1 },
-      Rocket: { state: 'ready', ang: Math.atan2(m.y - ip.y, m.x - ip.x), flown: 0 } });
+      Rocket: { state: 'ready', ang: Math.atan2(m.y - ip.y, m.x - ip.x), flown: 0, ore: 0 } });
     api.log(`채굴 로켓 R${serial.rocket} 설치`, 'ok');
     placing = false;
   }
@@ -543,7 +574,8 @@
     world.fx.push({ kind: 'boom', x: p.x, y: p.y, t: 0, dur: 0.6 });
     const towed = world.get(id, 'Towed');
     if (towed) endRecover(world, towed.by);
-    for (const [oid, m] of world.query('Mover')) if (m.mode === 'recover' && m.towing === id) endRecover(world, oid);
+    for (const [oid, m] of world.query('Mover')) if (m.towing === id) endRecover(world, oid);
+    if (carryPick === id) carryPick = null;
     const mine = world.get(id, 'Mover');
     if (mine?.towing) world.remove(mine.towing, 'Towed');
     world.destroy(id);
@@ -551,16 +583,47 @@
   function endRecover(world, id) {
     const m = world.get(id, 'Mover'); if (!m) return;
     if (m.towing) world.remove(m.towing, 'Towed');
-    m.mode = null; m.towing = null; m.target = null;
+    m.mode = null; m.towing = null; m.target = null; m.carryTo = null;
+  }
+  // 회수된 유닛이 캔 광물 → 임페일러 인벤토리
+  function deposit(world, id) {
+    const mn = world.get(id, 'Miner'), r = world.get(id, 'Rocket');
+    const got = (mn?.cargo || 0) + (r?.ore || 0);
+    world.stats.ore += got;
+    if (mn) mn.cargo = 0; if (r) r.ore = 0;
+    return got;
+  }
+  // 수송 드론(대기·연결)이 로켓을 들고 가서 목적지에 설치. 드론 1기 = 유닛 1기
+  function idleDrone(world, near) {
+    let best = null, bd = Infinity;
+    for (const [id, u, m, p, rcv] of world.query('Unit', 'Mover', 'Pos', 'Receiver')) {
+      if (u.type !== 'drone' || !rcv.linked || m.mode || world.has(id, 'Towed')) continue;
+      const d = dist(p, near); if (d < bd) { bd = d; best = id; }
+    }
+    return best;
+  }
+  function startCarry(world, api, rocketId, to) {
+    const best = idleDrone(world, world.get(rocketId, 'Pos'));
+    if (!best) { api.log('운반 가능한 수송 드론 없음 (연결된 대기 드론 필요)', 'warn'); return false; }
+    const m = world.get(best, 'Mover');
+    m.mode = 'carry'; m.towing = rocketId; m.carryTo = to; m.target = { ...world.get(rocketId, 'Pos') }; m.stuck = 0; m.lastD = undefined;
+    api.log(`${label(world, best)} 운반 모드 — ${label(world, rocketId)}를 들러 출동`);
+    return true;
+  }
+  function canDrop(world, m, rocketId) {
+    if (Math.abs(m.x) > HALF - 40 || Math.abs(m.y) > HALF - 40) return false;
+    let blocked = false;
+    forCells(m.x - 12, m.y - 12, m.x + 12, m.y + 12, (gx, gy, wx, wy) => {
+      if (solid(grid[gy * N + gx]) && Math.hypot(wx - m.x, wy - m.y) < 12) blocked = true;
+    });
+    if (blocked) return false;
+    for (const [id, b, p] of world.query('Body', 'Pos')) if (id !== rocketId && !world.get(id, 'Mover') && dist(p, m) < b.r + 12) return false;
+    return true;
   }
   function startRecover(world, api, targetId) {
     const tp = world.get(targetId, 'Pos');
-    let best = null, bd = Infinity;
-    for (const [id, u, m, p, rcv] of world.query('Unit', 'Mover', 'Pos', 'Receiver')) {
-      if (u.type !== 'drone' || id === targetId || !rcv.linked || m.mode || world.has(id, 'Towed')) continue;
-      const d = dist(p, tp); if (d < bd) { bd = d; best = id; }
-    }
-    if (!best) return api.log('회수 가능한 수송 드론 없음 (연결된 대기 드론 필요)', 'warn');
+    const best = idleDrone(world, tp);
+    if (!best || best === targetId) return api.log('회수 가능한 수송 드론 없음 (연결된 대기 드론 필요)', 'warn');
     const m = world.get(best, 'Mover');
     m.mode = 'recover'; m.towing = targetId; m.target = { ...tp }; m.stuck = 0; m.lastD = undefined;
     api.log(`${label(world, best)} 회수 모드 — ${label(world, targetId)}에게 출동`);
@@ -588,7 +651,8 @@
     const u = world.get(id, 'Unit').type;
     if (world.has(id, 'Inject')) { api.log(`${label(world, id)}: 연료 주입 중 — 명령 불가`, 'warn'); return false; }
     if (world.has(id, 'Towed')) return false;
-    if (world.get(id, 'Mover')?.mode === 'recover') { api.log(`${label(world, id)}: 회수 모드 중 — 명령 불가`, 'warn'); return false; }
+    const mm = world.get(id, 'Mover')?.mode;
+    if (mm === 'recover' || mm === 'carry') { api.log(`${label(world, id)}: ${mm === 'carry' ? '운반' : '회수'} 모드 중 — 명령 불가`, 'warn'); return false; }
     if (needsFuel(world, id)) { api.log(`${label(world, id)}: 연료 소진 — 회수 필요`, 'warn'); return false; }
     if (u !== 'impaler' && u !== 'ship' && !world.get(id, 'Receiver')?.linked) { api.log(`${label(world, id)}: 명령 불가 (신호 두절)`, 'warn'); return false; }
     return true;
@@ -685,7 +749,7 @@
     w.stats.dug += rock + ore;
     sfx.tick(ore > 0, d.kind === 'impaler' ? 0.7 : 1.15);
     const mn = w.get(id, 'Miner');
-    if (mn) mn.cargo = Math.min(NSandbox.state.params.shipCargo, mn.cargo + ore);
+    if (mn) mn.cargo += ore;
     else if (ore) w.stats.ore += ore;
     if (Math.random() < 0.6) { // 파편
       const tx = p.x + Math.cos(d.ang) * H.tip, ty = p.y + Math.sin(d.ang) * H.tip;
@@ -693,12 +757,13 @@
       w.fx.push({ kind: 'chip', ore: ore > 0, x: tx, y: ty, vx: Math.cos(a) * v, vy: Math.sin(a) * v, t: 0, dur: 0.5 + Math.random() * 0.4 });
     }
   }
-  function carveCircle(x, y, r) {
-    let n = 0;
+  function carveCircle(x, y, r) { // → [파낸 칸 수, 그중 광물 칸 수]
+    let n = 0, ore = 0;
     forCells(x - r, y - r, x + r, y + r, (gx, gy, wx, wy) => {
-      if (solid(grid[gy * N + gx]) && Math.hypot(wx - x, wy - y) <= r) { dig(gx, gy); n++; }
+      const v = grid[gy * N + gx];
+      if (solid(v) && Math.hypot(wx - x, wy - y) <= r) { if (v === ORE) ore++; dig(gx, gy); n++; }
     });
-    return n;
+    return [n, ore];
   }
   function oreNear(x, y, r) {
     let hit = false;
@@ -763,8 +828,8 @@
   // 이름·연료 막대·주입 진행·두절 표시
   function unitMarks(c, world, id, p, r, P, dy) {
     const f = world.get(id, 'Fuel'), inj = world.get(id, 'Inject'), rcv = world.get(id, 'Receiver');
-    const mn = world.get(id, 'Miner');
-    label2(c, world.get(id, 'Body').label + (mn ? ` ${mn.cargo}/${P.shipCargo}` : ''), p.x, p.y + dy + 10);
+    const ore = world.get(id, 'Miner')?.cargo ?? world.get(id, 'Rocket')?.ore ?? 0;
+    label2(c, world.get(id, 'Body').label + (ore ? ` · 광물 ${ore}` : ''), p.x, p.y + dy + 10);
     if (f) {
       const k = f.cur / f.max, w = 22;
       c.fillStyle = 'rgba(0,0,0,0.6)'; c.fillRect(p.x - w / 2, p.y + dy - 6, w, 3);
@@ -826,7 +891,8 @@
     if (sel.length !== 1) { if (barSig) { bar.hidden = true; bar.innerHTML = ''; barSig = ''; } return; }
     const id = sel[0][0], type = sel[0][2].type;
     const inj = world.get(id, 'Inject'), towed = world.has(id, 'Towed');
-    const beingRecovered = towed || world.query('Mover').some(r => r[1].mode === 'recover' && r[1].towing === id);
+    const beingRecovered = towed || world.query('Mover').some(r => (r[1].mode === 'recover' || r[1].mode === 'carry') && r[1].towing === id);
+    const carrying = towed && world.get(id, 'Towed').carry;
     const rcv = world.get(id, 'Receiver'), lost = rcv && !rcv.linked, fuel = world.get(id, 'Fuel');
     const parts = [];
     let buttons = [];
@@ -836,23 +902,36 @@
       parts.push(d.grinding ? '<span class="rec">선회 중 (암반 갈아내는 중)</span>'
         : d.drilling ? '<span class="rec">굴착 중</span>'
         : d.state === 'turn' ? '선회 중' : d.state === 'go' ? '직진 중' : '대기');
-      if (mn) parts.push(({ mine: '채굴 중', return: '귀환 중', idle: '채굴 대기' })[mn.mode], `적재 ${mn.cargo}/${P.shipCargo}`);
+      if (mn) parts.push(({ mine: '채굴 중', return: '복귀 중', idle: '채굴 대기' })[mn.mode], `캔 광물 ${mn.cargo}`);
+      if (mn && !inj && !beingRecovered && fuel.cur > 0 && mn.mode !== 'return') {
+        const b = document.createElement('button'); b.textContent = '복귀';
+        b.title = '임페일러로 돌아가 광물 하역 + 연료 주입';
+        b.onclick = () => { mn.mode = 'return'; mn.site = null; d.target = null; api.log(`${label(world, id)} 복귀 명령`); barSig = ''; };
+        buttons.push(b);
+      }
       parts.push(`드릴 방향 ${Math.round(toDeg(d.ang) / 5) * 5}°`);
       if (type === 'ship' && lost) parts.push('<span class="rec">신호권 밖 (명령 가능)</span>');
     } else if (type === 'rocket') {
       const r = world.get(id, 'Rocket');
       parts.push(r.state === 'spent' ? '<span class="lost">연료 소진</span>' : `조준 ${Math.round(toDeg(r.ang) / 5) * 5}° · 사거리 ${P.rocketRange}px`);
-      if (r.state === 'ready' && !inj && !lost) {
+      parts.push(`캔 광물 ${r.ore}`);
+      if (r.state === 'ready' && !inj && !lost && !beingRecovered) {
+        const cb = document.createElement('button'); cb.textContent = carryPick === id ? '위치 선택 중…' : '드론 운반';
+        cb.title = '수송 드론이 들고 가서 원하는 곳에 설치'; cb.disabled = carryPick === id;
+        cb.onclick = () => { carryPick = id; placing = false; barSig = ''; };
         const b = document.createElement('button'); b.textContent = '발사 (F)'; b.className = 'danger';
-        b.onclick = () => { fireRocket(world, api, id); barSig = ''; }; buttons.push(b);
+        b.onclick = () => { fireRocket(world, api, id); barSig = ''; };
+        buttons.push(cb, b);
       }
     } else {
       parts.push(`${countOf(world, type)}/${P[FLYERS[type].maxKey]}`);
-      if (world.get(id, 'Mover').mode === 'recover') parts.push('<span class="rec">회수 모드</span>');
+      const mm = world.get(id, 'Mover');
+      if (mm.mode === 'recover') parts.push('<span class="rec">회수 모드</span>');
+      if (mm.mode === 'carry') parts.push('<span class="rec">운반 중</span>');
     }
     if (fuel && !world.has(id, 'Rocket')) parts.push(`연료 ${Math.ceil(fuel.cur)}/${fuel.max}`);
     if (inj) parts.push(`<span class="rec">연료 주입 중 ${Math.floor(inj.t / inj.dur * 10) * 10}% — 명령 불가</span>`);
-    else if (beingRecovered) parts.push('<span class="rec">회수 중</span>');
+    else if (beingRecovered) parts.push(`<span class="rec">${carrying || world.query('Mover').some(r => r[1].mode === 'carry' && r[1].towing === id) ? '운반 중' : '회수 중'}</span>`);
     else if (lost && type !== 'ship') parts.push('<span class="lost">신호 두절</span>');
     else if (type === 'ship' && fuel.cur <= 0) parts.push('<span class="lost">연료 고갈</span>');
 
@@ -908,6 +987,6 @@
     };
   }
   // 테스트용 노출
-  NSandbox._td = { get grid() { return grid; }, N, CELL, HALF, ORE, fireRocket, tryPlaceRocket, startRecover, canCommand, sfx,
+  NSandbox._td = { get grid() { return grid; }, N, CELL, HALF, ORE, fireRocket, tryPlaceRocket, startRecover, startCarry, canDrop, canCommand, sfx,
                    setPlacing: v => { placing = v; } };
 })();
