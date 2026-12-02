@@ -42,37 +42,39 @@
     ui.select.value = scene.id;
   }
 
-  // 파라미터 패널. params 항목에 page(탭 이름)·section(소제목)을 적으면 탭으로 나눠 보여 준다.
+  // 사이드바 페이지. params 항목에 page(탭 이름)·section(소제목)을 적으면 사이드바가 탭으로 나뉜다.
+  // 첫 탭(scene.infoPage, 기본 '설명')은 씬 설명 + 씬 전용 UI(sideUI), 나머지 탭은 해당 page의 파라미터.
   function buildParamPanel(scene) {
-    ui.params.innerHTML = '';
+    ui.params.innerHTML = ''; ui.tabs.innerHTML = '';
     const entries = Object.entries(scene.params || {});
     const pages = [...new Set(entries.map(([, p]) => p.page).filter(Boolean))];
-    let tabs = null, body = ui.params;
-    if (pages.length) {
-      if (!pages.includes(state.paramPage)) state.paramPage = pages[0];
-      tabs = document.createElement('div'); tabs.className = 'param-tabs';
-      body = document.createElement('div');
-      ui.params.append(tabs, body);
-    }
+    const info = scene.infoPage || '설명';
+    const all = pages.length ? [info, ...pages] : [];
+    ui.tabs.hidden = !all.length;
+    if (all.length && !all.includes(state.paramPage)) state.paramPage = info;
     const render = () => {
-      body.innerHTML = '';
-      if (tabs) {
-        tabs.innerHTML = '';
-        for (const pg of pages) {
+      ui.params.innerHTML = '';
+      const onInfo = !all.length || state.paramPage === info;
+      ui.descSection.style.display = onInfo ? '' : 'none';
+      ui.sideUI.style.display = onInfo ? '' : 'none';
+      ui.params.style.display = !all.length || !onInfo ? '' : 'none';
+      if (all.length) {
+        ui.tabs.innerHTML = '';
+        for (const pg of all) {
           const b = document.createElement('button'); b.textContent = pg;
           if (pg === state.paramPage) b.className = 'active';
-          b.onclick = () => { state.paramPage = pg; render(); };
-          tabs.append(b);
+          b.onclick = () => { state.paramPage = pg; render(); ui.pages.scrollTop = 0; };
+          ui.tabs.append(b);
         }
       }
       let section = null;
       for (const [key, p] of entries) {
-        if (tabs && p.page !== state.paramPage) continue;
+        if (all.length && p.page !== state.paramPage) continue;
         if (p.section && p.section !== section) {
           section = p.section;
-          const h = document.createElement('div'); h.className = 'param-section'; h.textContent = section; body.append(h);
+          const h = document.createElement('div'); h.className = 'param-section'; h.textContent = section; ui.params.append(h);
         }
-        body.append(paramRow(key, p));
+        ui.params.append(paramRow(key, p));
       }
     };
     render();
@@ -237,6 +239,13 @@
       leftUI: document.getElementById('left-bar'),
     };
     // index.html은 Pages에 캐시되므로, 새로 생긴 UI 요소와 스타일은 여기서 만든다
+    // 사이드바: 헤더 → 탭 → 페이지 영역(설명·씬 UI·파라미터, 스크롤) → 로그
+    ui.descSection = ui.desc.parentElement;
+    ui.tabs = document.createElement('div'); ui.tabs.id = 'side-tabs'; ui.tabs.className = 'param-tabs';
+    ui.pages = document.createElement('div'); ui.pages.id = 'side-pages';
+    const header = ui.select.parentElement;
+    header.after(ui.tabs); ui.tabs.after(ui.pages);
+    ui.pages.append(ui.descSection, ui.sideUI, ui.params);
     if (!ui.leftUI) {
       ui.leftUI = document.createElement('div'); ui.leftUI.id = 'left-bar';
       document.getElementById('stage').append(ui.leftUI);
@@ -244,9 +253,13 @@
     if (!document.getElementById('engine-style')) {
       const st = document.createElement('style'); st.id = 'engine-style';
       st.textContent = `
-        .param-tabs { display: flex; gap: 4px; margin-bottom: 10px; position: sticky; top: 0; }
-        .param-tabs button { flex: 1; padding: 5px 0; }
-        .param-tabs button.active { background: #24324a; border-color: #7fd1ff; color: #fff; }
+        #side-tabs { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; padding: 8px 12px; border-bottom: 1px solid #1c212b; }
+        #side-tabs[hidden] { display: none; }
+        #side-tabs button { padding: 5px 2px; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        #side-tabs button.active { background: #24324a; border-color: #7fd1ff; color: #fff; }
+        #side-pages { flex: 1; min-height: 0; overflow: auto; }
+        #side-pages > section:last-child { border-bottom: 0; }
+        #log { flex: 0 0 18vh; border-top: 1px solid #1c212b; }
         .param-section { margin: 12px 0 6px; padding-bottom: 3px; border-bottom: 1px solid #222a36; color: #f1d9a6; font-weight: 600; font-size: 12px; }
         .param-section:first-child { margin-top: 0; }
         #left-bar { position: absolute; left: 10px; top: 50%; transform: translateY(-50%); display: flex; flex-direction: column; gap: 6px;
@@ -257,7 +270,7 @@
         #left-bar .tool svg { width: 30px; height: 30px; }
         #left-bar .tool.active { background: #24324a; border-color: #7fd1ff; color: #fff; }
         #left-bar .tool .n { color: #7fd1ff; font-variant-numeric: tabular-nums; }
-        #params { overflow: auto; max-height: 45vh; }`;
+        `;
       document.head.append(st);
     }
     for (const s of scenes) {
